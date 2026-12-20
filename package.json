@@ -1,0 +1,22 @@
+{
+  "name": "prism-analytics",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Prism Analytics — Connect datasets from files, URLs/Google Sheets, and SQL databases for instant smart charts and interactive dashboards.",
+  "workspaces": [
+    "packages/*",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,magenta \"npm run dev -w @prism/server\" \"npm run dev -w @prism/client\"",
+    "build": "npm run build -w @prism/shared && npm run build -w @prism/server && npm run build -w @prism/client",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2"
+  }
+}
