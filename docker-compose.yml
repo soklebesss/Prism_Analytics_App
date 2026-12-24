@@ -1,0 +1,23 @@
+services:
+  prism:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: prism-analytics
+    ports:
+      - "${PRISM_PORT:-4000}:4000"
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      PRISM_DATA_DIR: /app/data
+      PRISM_PYTHON_PATH: /app/server/curation_engine/.venv/bin/python
+      # Optional: set a 32+ byte secret key to override auto-generated key file inside /app/data
+      ANALYTICS_SECRET_KEY: "${ANALYTICS_SECRET_KEY:-}"
+      # Optional comma-separated CORS allowlist (empty = allow all origins for local use)
+      PRISM_ALLOWED_ORIGINS: "${PRISM_ALLOWED_ORIGINS:-}"
+    volumes:
+      - ./data:/app/data
+    extra_hosts:
+      # Allows containerized Prism to connect to host-local Ollama (11434) / LM Studio (1234)
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

@@ -5,6 +5,7 @@ import type {
   NumberFormatHint,
   SemanticColumnType,
 } from '@prism/shared';
+import { detectPiiTypeTs } from '../utils/piiMask.js';
 
 export interface ProfiledDataset {
   columns: ColumnProfile[];
@@ -416,6 +417,7 @@ export function profileAndNormalizeRows(rawRows: Record<string, unknown>[]): Pro
       }
     }
 
+    const piiDetected = detectPiiTypeTs(h.name, samples);
     const profile: ColumnProfile = {
       name: h.name,
       storageName: h.storageName,
@@ -424,6 +426,7 @@ export function profileAndNormalizeRows(rawRows: Record<string, unknown>[]): Pro
       nullCount,
       distinctCount,
       sampleValues: samples,
+      ...(piiDetected ? { isPii: true, piiType: piiDetected } : {}),
     };
 
     if (finalType === 'number' && numbers.length > 0) {

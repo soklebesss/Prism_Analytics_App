@@ -3,14 +3,21 @@ import { Router } from 'express';
 import {
   createDashboardSchema,
   createWidgetSchema,
+  importBlueprintRequestSchema,
   updateDashboardLayoutSchema,
   updateDashboardSchema,
   updateWidgetSchema,
   type DashboardFilterDefinition,
 } from '@prism/shared';
+import type { AppDatabase } from '../db/database.js';
 import type { AnalyticsRepository } from '../db/repository.js';
+import {
+  buildDashboardHtmlSnapshotAsync,
+  exportDashboardBlueprint,
+  importDashboardBlueprint,
+} from '../services/exportService.js';
 
-export function createDashboardsRouter(repo: AnalyticsRepository): Router {
+export function createDashboardsRouter(repo: AnalyticsRepository, appDb?: AppDatabase): Router {
   const router = Router();
 
   router.get('/', (_req, res) => {
@@ -109,6 +116,44 @@ export function createDashboardsRouter(repo: AnalyticsRepository): Router {
 
       const full = repo.getDashboardDetail(created.id)!;
       res.status(201).json({ dashboard: full });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/import-blueprint', (req, res, next) => {
+    try {
+      const parsed = importBlueprintRequestSchema.parse(req.body);
+      const result = importDashboardBlueprint(repo, parsed);
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:id/blueprint', (req, res) => {
+    const blueprint = exportDashboardBlueprint(repo, req.params.id);
+    if (!blueprint) {
+      res.status(404).json({ error: 'Dashboard not found.' });
+      return;
+    }
+    res.json({ blueprint });
+  });
+
+  router.get('/:id/snapshot', async (req, res, next) => {
+    try {
+      if (!appDb) {
+        res.status(501).json({ error: 'Snapshot generator is unavailable.' });
+        return;
+      }
+      const snapshot = await buildDashboardHtmlSnapshotAsync(appDb, repo, req.params.id);
+      if (!snapshot) {
+        res.status(404).json({ error: 'Dashboard not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${snapshot.fileName}"`);
+      res.send(snapshot.html);
     } catch (err) {
       next(err);
     }

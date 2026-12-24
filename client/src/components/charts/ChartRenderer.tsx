@@ -8,6 +8,7 @@ import { DataTableWidget } from './DataTableWidget';
 
 export interface ChartRendererHandle {
   exportPng: (fileName?: string) => void;
+  exportSvg: (fileName?: string) => void;
 }
 
 interface ChartRendererProps {
@@ -28,6 +29,8 @@ function hasRenderableChartData(data: ChartQueryResult): boolean {
   if (data.chartType === 'scatter') return (data.scatterPoints?.length ?? 0) > 0;
   if (data.chartType === 'histogram') return (data.histogramBins?.length ?? 0) > 0;
   if (data.chartType === 'heatmap') return (data.heatmapCells?.length ?? 0) > 0;
+  if (data.chartType === 'funnel') return (data.funnelSteps?.length ?? 0) > 0;
+  if (data.chartType === 'cohort') return (data.cohortData?.cohorts.length ?? 0) > 0;
   return (data.categories?.length ?? 0) > 0 && (data.series?.length ?? 0) > 0;
 }
 
@@ -59,8 +62,35 @@ export const ChartRenderer = forwardRef<ChartRendererHandle, ChartRendererProps>
           a.download = `${safeName || 'chart'}.png`;
           a.click();
         },
+        exportSvg(fileName?: string) {
+          if (!data || !isEChartsType) return;
+          const width = containerRef.current?.clientWidth || 720;
+          const height = containerRef.current?.clientHeight || 420;
+          const tmp = document.createElement('div');
+          tmp.style.width = `${width}px`;
+          tmp.style.height = `${height}px`;
+          const svgChart = echarts.init(tmp, undefined, { renderer: 'svg', width, height });
+          try {
+            const option = buildEChartsOption(config, data, theme);
+            svgChart.setOption({ ...option, animation: false });
+            const svgStr = svgChart.renderToSVGString();
+            const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            const safeName = (fileName || config.title || 'chart')
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-|-$/g, '');
+            a.download = `${safeName || 'chart'}.svg`;
+            a.click();
+            URL.revokeObjectURL(url);
+          } finally {
+            svgChart.dispose();
+          }
+        },
       }),
-      [config.title, theme],
+      [config, data, isEChartsType, theme],
     );
 
     useEffect(() => {

@@ -7,19 +7,44 @@ import type {
   ChartQueryResult,
   ColumnProfile,
   ColumnValuesResponse,
+  DatasetMetric,
   DateGranularity,
   FilterCondition,
   HeatmapCell,
   HistogramBin,
+  NumberFormatHint,
   ScatterPoint,
   TableQueryResult,
 } from '@prism/shared';
 import type { AppDatabase } from '../db/database.js';
+import { MetricsRepository } from '../db/metricsRepository.js';
 import {
   assertSafeStorageColumn,
   assertSafeTableName,
   type StoredDatasetRecord,
 } from '../db/repository.js';
+import { LruCache, type LruCacheStats } from '../utils/lruCache.js';
+import { maskPiiValueTs } from '../utils/piiMask.js';
+import {
+  applyWindowTransform,
+  computeCohortRetention,
+  computeExtendedAgg,
+  computeFunnelSteps,
+  computeKpiComparison,
+  isExtendedNumericAgg,
+} from './biTransforms.js';
+import { getSharedDuckDbWorker } from './duckdbBridge.js';
+import { compileFormula, type CompiledFormula } from './formulaCompiler.js';
+
+const chartQueryCache = new LruCache<string, ChartQueryResult>(250);
+
+export function clearChartQueryCache(): void {
+  chartQueryCache.clear();
+}
+
+export function getChartQueryCacheStats(): LruCacheStats {
+  return chartQueryCache.stats();
+}
 
 export class QueryValidationError extends Error {
   public readonly statusCode = 400;
@@ -70,7 +95,122 @@ function dateBucketExpr(storageCol: string, granularity: DateGranularity): strin
   }
 }
 
-function buildAggregateExpr(agg: AggregationType, yCol: ColumnProfile | null): string {
+interface CompiledMetricEntry {
+  metric: DatasetMetric;
+  compiled: CompiledFormula;
+}
+
+interface ResolvedMeasure {
+  col: ColumnProfile | null;
+  metric: CompiledMetricEntry | null;
+  label: string;
+  numberFormat?: NumberFormatHint;
+  currencySymbol?: string;
+}
+
+function loadCompiledMetrics(
+  appDb: AppDatabase,
+  dataset: StoredDatasetRecord,
+  parameters: Record<string, number> = {},
+): {
+  metricMap: Map<string, CompiledMetricEntry>;
+  signature: string;
+} {
+  const metrics = new MetricsRepository(appDb).listByDataset(dataset.id);
+  const metricMap = new Map<string, CompiledMetricEntry>();
+  const sigParts: string[] = [];
+
+  for (const m of metrics) {
+    sigParts.push(`${m.id}:${m.name}:${m.updatedAt}:${m.expression}`);
+    try {
+      const compiled = compileFormula(m.expression, dataset.columns, parameters);
+      metricMap.set(m.name, { metric: m, compiled });
+    } catch {
+      // Skip stale metric if schema changed after refresh
+    }
+  }
+  return { metricMap, signature: sigParts.join('|') };
+}
+
+function resolveMeasure(
+  colMap: Map<string, ColumnProfile>,
+  metricMap: Map<string, CompiledMetricEntry>,
+  name: string | undefined,
+  requiredLabel?: string,
+): ResolvedMeasure {
+  if (!name) {
+    if (requiredLabel) {
+      throw new QueryValidationError(`Missing required column: ${requiredLabel}.`);
+    }
+    return { col: null, metric: null, label: 'Count', numberFormat: 'plain' };
+  }
+  const met = metricMap.get(name);
+  if (met) {
+    return {
+      col: null,
+      metric: met,
+      label: met.metric.label || met.metric.name,
+      numberFormat: met.metric.numberFormat,
+      currencySymbol: met.metric.currencySymbol ?? undefined,
+    };
+  }
+  const col = resolveColumn(colMap, name, requiredLabel);
+  return {
+    col,
+    metric: null,
+    label: col ? col.name : 'Count',
+    numberFormat: col?.numberFormat,
+    currencySymbol: col?.currencySymbol,
+  };
+}
+
+function needsJsExtendedAgg(agg: AggregationType, measure: ResolvedMeasure): boolean {
+  if (!isExtendedNumericAgg(agg)) return false;
+  if (measure.metric) return !measure.metric.compiled.isAggregate;
+  return Boolean(measure.col && measure.col.type === 'number');
+}
+
+function getRowNumericExpr(measure: ResolvedMeasure): string {
+  if (measure.metric) return `(${measure.metric.compiled.sqliteSql})`;
+  if (measure.col) return `CAST("${assertSafeStorageColumn(measure.col.storageName)}" AS REAL)`;
+  return '1';
+}
+
+function measureFormatMeta(agg: AggregationType, measure: ResolvedMeasure): {
+  numberFormat?: NumberFormatHint;
+  currencySymbol?: string;
+} {
+  const isCountOnly = (agg === 'count' || agg === 'count_distinct') && !measure.metric;
+  return {
+    numberFormat: isCountOnly ? 'plain' : measure.numberFormat,
+    currencySymbol: isCountOnly ? undefined : measure.currencySymbol,
+  };
+}
+
+function buildMeasureAggregateExpr(agg: AggregationType, measure: ResolvedMeasure): string {
+  if (measure.metric) {
+    if (measure.metric.compiled.isAggregate) {
+      return measure.metric.compiled.sqliteSql;
+    }
+    const expr = `(${measure.metric.compiled.sqliteSql})`;
+    switch (agg) {
+      case 'count':
+        return `COUNT(${expr})`;
+      case 'count_distinct':
+        return `COUNT(DISTINCT ${expr})`;
+      case 'sum':
+        return `SUM(${expr})`;
+      case 'avg':
+        return `AVG(${expr})`;
+      case 'min':
+        return `MIN(${expr})`;
+      case 'max':
+        return `MAX(${expr})`;
+      default:
+        return `SUM(${expr})`;
+    }
+  }
+  const yCol = measure.col;
   if (!yCol) {
     return 'COUNT(*)';
   }
@@ -90,6 +230,9 @@ function buildAggregateExpr(agg: AggregationType, yCol: ColumnProfile | null): s
       return `MIN(${quoted})`;
     case 'max':
       return `MAX(${quoted})`;
+    default:
+      // Non-numeric columns with extended numeric aggs fall back to COUNT
+      return `COUNT(${quoted})`;
   }
 }
 
@@ -250,6 +393,7 @@ export function getDatasetRows(
     sortDir?: 'asc' | 'desc';
     search?: string;
     filters?: FilterCondition[];
+    maskPii?: boolean;
   } = {},
 ): TableQueryResult {
   const safeTable = assertSafeTableName(dataset.tableName);
@@ -294,10 +438,13 @@ export function getDatasetRows(
     .prepare(`SELECT ${selectCols} FROM "${safeTable}" ${whereSql} ${orderSql} LIMIT ? OFFSET ?`)
     .all(...params, pageSize, offset) as Record<string, unknown>[];
 
+  const shouldMaskPii = options.maskPii !== false;
   const mappedRows = rawRows.map((raw) => {
     const out: Record<string, unknown> = {};
     for (const c of dataset.columns) {
-      out[c.name] = raw[c.storageName] ?? null;
+      const val = raw[c.storageName] ?? null;
+      out[c.name] =
+        shouldMaskPii && c.isPii && val !== null ? maskPiiValueTs(val, c.piiType) : val;
     }
     return out;
   });
@@ -367,6 +514,281 @@ export function executeChartQuery(
   dataset: StoredDatasetRecord,
   req: ChartQueryRequest,
 ): ChartQueryResult {
+  const { metricMap, signature: metricsSignature } = loadCompiledMetrics(
+    appDb,
+    dataset,
+    req.parameters ?? {},
+  );
+  const cacheKey = `${appDb.dbPath}:${dataset.id}:${dataset.tableName}:${dataset.rowCount}:${dataset.lastSyncedAt}:${dataset.updatedAt}:${metricsSignature}:${JSON.stringify(req)}`;
+  const cached = chartQueryCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const result = executeChartQueryUncached(appDb, dataset, req, metricMap);
+  chartQueryCache.set(cacheKey, result);
+  return result;
+}
+
+async function attachStatisticalOverlays(
+  result: ChartQueryResult,
+  config: ChartConfig,
+  columns: ColumnProfile[],
+): Promise<ChartQueryResult> {
+  const wantTrendline = Boolean(config.showTrendline);
+  const wantAnomalies = Boolean(config.showAnomalies);
+  const forecastHorizon = Math.max(0, Math.min(60, Number(config.forecastHorizon ?? 0) || 0));
+
+  if (!wantTrendline && !wantAnomalies && forecastHorizon === 0) {
+    return result;
+  }
+
+  const worker = getSharedDuckDbWorker();
+  try {
+    if (config.chartType === 'scatter') {
+      if (!wantTrendline || !result.scatterPoints || result.scatterPoints.length < 2) {
+        return result;
+      }
+      const overlays = await worker.computeChartOverlays({
+        chartType: 'scatter',
+        showTrendline: true,
+        scatterPoints: result.scatterPoints,
+      });
+      return { ...result, ...overlays };
+    }
+
+    if (
+      (config.chartType === 'line' ||
+        config.chartType === 'area' ||
+        config.chartType === 'bar') &&
+      result.categories &&
+      result.categories.length >= 2 &&
+      result.series &&
+      result.series.length > 0
+    ) {
+      const xCol = columns.find((c) => c.name === config.xColumn);
+      const gran = config.dateGranularity ?? xCol?.dateGranularity ?? 'month';
+      const overlays = await worker.computeChartOverlays({
+        chartType: config.chartType,
+        showTrendline: wantTrendline,
+        showAnomalies: wantAnomalies,
+        forecastHorizon: config.chartType === 'line' || config.chartType === 'area' ? forecastHorizon : 0,
+        dateGranularity: gran,
+        categories: result.categories,
+        values: result.series[0]!.values,
+      });
+      return { ...result, ...overlays };
+    }
+  } catch {
+    // Non-fatal: return base chart result if overlay stats cannot be computed (e.g. <3 points)
+  }
+  return result;
+}
+
+/**
+ * Unified async query router: Parquet-backed datasets execute natively in the persistent
+ * DuckDB worker (<15ms warm); SQLite datasets execute via the indexed in-process path.
+ */
+export async function executeChartQueryAsync(
+  appDb: AppDatabase,
+  dataset: StoredDatasetRecord,
+  req: ChartQueryRequest,
+): Promise<ChartQueryResult> {
+  const hasOverlays = Boolean(
+    req.config.showTrendline ||
+      req.config.showAnomalies ||
+      (req.config.forecastHorizon && req.config.forecastHorizon > 0),
+  );
+
+  if (dataset.storageFormat !== 'parquet' || !dataset.parquetPath) {
+    if (!hasOverlays) {
+      return executeChartQuery(appDb, dataset, req);
+    }
+    const { signature: metricsSignature } = loadCompiledMetrics(
+      appDb,
+      dataset,
+      req.parameters ?? {},
+    );
+    const ovKey = `sqov:${appDb.dbPath}:${dataset.id}:${dataset.tableName}:${dataset.rowCount}:${dataset.lastSyncedAt}:${dataset.updatedAt}:${metricsSignature}:${JSON.stringify(req)}`;
+    const cachedOv = chartQueryCache.get(ovKey);
+    if (cachedOv) {
+      return cachedOv;
+    }
+    const base = executeChartQuery(appDb, dataset, req);
+    const enriched = await attachStatisticalOverlays(base, req.config, dataset.columns);
+    chartQueryCache.set(ovKey, enriched);
+    return enriched;
+  }
+
+  const { metricMap, signature: metricsSignature } = loadCompiledMetrics(
+    appDb,
+    dataset,
+    req.parameters ?? {},
+  );
+  const cacheKey = `pq:${dataset.id}:${dataset.parquetPath}:${dataset.rowCount}:${dataset.lastSyncedAt}:${dataset.updatedAt}:${metricsSignature}:${JSON.stringify(req)}`;
+  const cached = chartQueryCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const worker = getSharedDuckDbWorker();
+  const config = req.config;
+  try {
+    // Cohort retention uses distinct (entity, period) pairs from DuckDB + deterministic matrix builder
+    if (config.chartType === 'cohort') {
+      const colMap = buildColumnMap(dataset.columns);
+      const xCol = resolveColumn(colMap, config.xColumn, 'Cohort date column')!;
+      const entityCol = resolveColumn(
+        colMap,
+        config.cohortEntityColumn ?? config.seriesColumn,
+        'Cohort entity / user column',
+      )!;
+      const rawGran = config.dateGranularity ?? xCol.dateGranularity ?? 'month';
+      const periodUnit: 'day' | 'week' | 'month' =
+        rawGran === 'day' || rawGran === 'week' ? rawGran : 'month';
+      const cohortPairs = await worker.getCohortPairs(dataset.parquetPath, dataset.columns, {
+        dateColumn: xCol.name,
+        entityColumn: entityCol.name,
+        granularity: periodUnit,
+        widgetFilters: config.filters,
+        externalFilters: req.filters,
+      });
+      const maxPeriods = Math.max(1, Math.min(24, config.cohortMaxPeriods ?? 12));
+      const cohortResult: ChartQueryResult = {
+        chartType: 'cohort',
+        filteredRowCount: cohortPairs.filteredRowCount,
+        appliedFilterCount: cohortPairs.appliedFilterCount,
+        cohortData: computeCohortRetention(cohortPairs.pairs, periodUnit, maxPeriods),
+      };
+      chartQueryCache.set(cacheKey, cohortResult);
+      return cohortResult;
+    }
+
+    const compiledMetricsPayload: Record<
+      string,
+      {
+        duckdbSql: string;
+        isAggregate: boolean;
+        numberFormat?: string;
+        currencySymbol?: string | null;
+        label?: string;
+      }
+    > = {};
+    for (const [name, entry] of metricMap.entries()) {
+      compiledMetricsPayload[name] = {
+        duckdbSql: entry.compiled.duckdbSql,
+        isAggregate: entry.compiled.isAggregate,
+        numberFormat: entry.metric.numberFormat,
+        currencySymbol: entry.metric.currencySymbol,
+        label: entry.metric.label,
+      };
+    }
+
+    const rawResult = (await worker.queryChart(
+      dataset.parquetPath,
+      dataset.columns,
+      req,
+      compiledMetricsPayload,
+    )) as ChartQueryResult & {
+      rawFunnelStages?: Array<{ stage: string; value: number }>;
+    };
+
+    let processed: ChartQueryResult = rawResult;
+
+    if (config.chartType === 'funnel') {
+      const { rawFunnelStages, ...rest } = rawResult;
+      processed = {
+        ...rest,
+        funnelSteps: computeFunnelSteps(rawFunnelStages ?? [], config.funnelStages),
+      };
+    }
+
+    if (
+      config.chartType === 'kpi' &&
+      processed.kpi &&
+      config.comparisonPeriod &&
+      config.comparisonPeriod !== 'none'
+    ) {
+      processed = {
+        ...processed,
+        kpi: {
+          ...processed.kpi,
+          comparison: computeKpiComparison(processed.kpi.sparkline, config.comparisonPeriod),
+        },
+      };
+    }
+
+    const transformed = applyWindowTransform(processed, config);
+    const finalResult = hasOverlays
+      ? await attachStatisticalOverlays(transformed, config, dataset.columns)
+      : transformed;
+    chartQueryCache.set(cacheKey, finalResult);
+    return finalResult;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes('does not exist in this dataset') ||
+      msg.includes('Missing required column') ||
+      msg.includes('requires numeric') ||
+      msg.includes('requires a numeric') ||
+      msg.includes('not found in dataset')
+    ) {
+      throw new QueryValidationError(msg);
+    }
+    throw err;
+  }
+}
+
+export async function getDatasetRowsAsync(
+  appDb: AppDatabase,
+  dataset: StoredDatasetRecord,
+  options: {
+    page?: number;
+    pageSize?: number;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc';
+    search?: string;
+    filters?: FilterCondition[];
+    maskPii?: boolean;
+  } = {},
+): Promise<TableQueryResult> {
+  if (dataset.storageFormat === 'parquet' && dataset.parquetPath) {
+    const worker = getSharedDuckDbWorker();
+    return worker.getRows(dataset.parquetPath, dataset.columns, {
+      ...options,
+      maskPii: options.maskPii !== false,
+    });
+  }
+  return getDatasetRows(appDb, dataset, options);
+}
+
+export async function getColumnValuesAsync(
+  appDb: AppDatabase,
+  dataset: StoredDatasetRecord,
+  columnName: string,
+  search?: string,
+): Promise<ColumnValuesResponse> {
+  if (dataset.storageFormat === 'parquet' && dataset.parquetPath) {
+    const worker = getSharedDuckDbWorker();
+    try {
+      return await worker.getColumnValues(dataset.parquetPath, dataset.columns, columnName, search);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('does not exist in this dataset')) {
+        throw new QueryValidationError(msg);
+      }
+      throw err;
+    }
+  }
+  return getColumnValues(appDb, dataset, columnName, search);
+}
+
+function executeChartQueryUncached(
+  appDb: AppDatabase,
+  dataset: StoredDatasetRecord,
+  req: ChartQueryRequest,
+  metricMap: Map<string, CompiledMetricEntry>,
+): ChartQueryResult {
   const config: ChartConfig = req.config;
   const safeTable = assertSafeTableName(dataset.tableName);
   const colMap = buildColumnMap(dataset.columns);
@@ -397,17 +819,35 @@ export function executeChartQuery(
 
   // 2. KPI Card
   if (config.chartType === 'kpi') {
-    const yCol = resolveColumn(colMap, config.yColumn);
-    const aggExpr = buildAggregateExpr(config.aggregation, yCol);
-    const row = appDb.db
-      .prepare(`SELECT ${aggExpr} AS val FROM "${safeTable}" ${where.clause}`)
-      .get(...where.params) as { val: number | null };
+    const yMeasure = resolveMeasure(colMap, metricMap, config.yColumn);
+    const useJsExt = needsJsExtendedAgg(config.aggregation, yMeasure);
+    let value: number | null = null;
 
-    const rawVal = row?.val;
-    const value = rawVal === null || rawVal === undefined ? null : roundNum(rawVal);
+    if (useJsExt && isExtendedNumericAgg(config.aggregation)) {
+      const valExpr = getRowNumericExpr(yMeasure);
+      const rawRows = appDb.db
+        .prepare(`SELECT ${valExpr} AS v FROM "${safeTable}" ${where.clause}`)
+        .all(...where.params) as Array<{ v: unknown }>;
+      const nums = rawRows
+        .map((r) => (r.v === null || r.v === undefined ? Number.NaN : Number(r.v)))
+        .filter((n) => Number.isFinite(n));
+      value = computeExtendedAgg(nums, config.aggregation);
+    } else {
+      const aggExpr = buildMeasureAggregateExpr(config.aggregation, yMeasure);
+      const row = appDb.db
+        .prepare(`SELECT ${aggExpr} AS val FROM "${safeTable}" ${where.clause}`)
+        .get(...where.params) as { val: number | null };
+      const rawVal = row?.val;
+      value = rawVal === null || rawVal === undefined ? null : roundNum(rawVal);
+    }
 
     let sparkline: Array<{ x: string; y: number }> | undefined;
-    const sparkDateCol = resolveColumn(colMap, config.kpiSparklineDateColumn);
+    const compMode = config.comparisonPeriod ?? 'none';
+    let sparkDateCol = resolveColumn(colMap, config.kpiSparklineDateColumn);
+    if (!sparkDateCol && compMode !== 'none') {
+      sparkDateCol = dataset.columns.find((c) => c.type === 'date') ?? null;
+    }
+
     if (sparkDateCol && sparkDateCol.type === 'date') {
       const gran = config.dateGranularity ?? sparkDateCol.dateGranularity ?? 'month';
       const xExpr = dateBucketExpr(sparkDateCol.storageName, gran);
@@ -415,17 +855,47 @@ export function executeChartQuery(
         where,
         `"${assertSafeStorageColumn(sparkDateCol.storageName)}" IS NOT NULL`,
       );
-      const sparkRows = appDb.db
-        .prepare(
-          `SELECT ${xExpr} AS x, ${aggExpr} AS y
-           FROM "${safeTable}" ${sparkWhere}
-           GROUP BY x
-           ORDER BY x ASC
-           LIMIT 40`,
-        )
-        .all(...where.params) as Array<{ x: string; y: number }>;
-      sparkline = sparkRows.map((r) => ({ x: String(r.x), y: roundNum(r.y) }));
+      if (useJsExt && isExtendedNumericAgg(config.aggregation)) {
+        const valExpr = getRowNumericExpr(yMeasure);
+        const rawRows = appDb.db
+          .prepare(`SELECT ${xExpr} AS x, ${valExpr} AS v FROM "${safeTable}" ${sparkWhere}`)
+          .all(...where.params) as Array<{ x: string; v: unknown }>;
+        const grouped = new Map<string, number[]>();
+        for (const r of rawRows) {
+          const n = r.v === null || r.v === undefined ? Number.NaN : Number(r.v);
+          if (!Number.isFinite(n)) continue;
+          const k = String(r.x);
+          let arr = grouped.get(k);
+          if (!arr) {
+            arr = [];
+            grouped.set(k, arr);
+          }
+          arr.push(n);
+        }
+        sparkline = Array.from(grouped.entries())
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .slice(0, 60)
+          .map(([x, vals]) => ({
+            x,
+            y: computeExtendedAgg(vals, config.aggregation as 'median' | 'p90' | 'p95' | 'p99' | 'stddev') ?? 0,
+          }));
+      } else {
+        const aggExpr = buildMeasureAggregateExpr(config.aggregation, yMeasure);
+        const sparkRows = appDb.db
+          .prepare(
+            `SELECT ${xExpr} AS x, ${aggExpr} AS y
+             FROM "${safeTable}" ${sparkWhere}
+             GROUP BY x
+             ORDER BY x ASC
+             LIMIT 60`,
+          )
+          .all(...where.params) as Array<{ x: string; y: number }>;
+        sparkline = sparkRows.map((r) => ({ x: String(r.x), y: roundNum(r.y) }));
+      }
     }
+
+    const fmt = measureFormatMeta(config.aggregation, yMeasure);
+    const comparison = computeKpiComparison(sparkline, compMode);
 
     return {
       chartType: 'kpi',
@@ -435,14 +905,11 @@ export function executeChartQuery(
         value,
         rowCount: filteredRowCount,
         aggregation: config.aggregation,
-        columnName: yCol?.name,
-        numberFormat: config.aggregation === 'count' || config.aggregation === 'count_distinct'
-          ? 'plain'
-          : yCol?.numberFormat,
-        currencySymbol: config.aggregation === 'count' || config.aggregation === 'count_distinct'
-          ? undefined
-          : yCol?.currencySymbol,
+        columnName: yMeasure.col || yMeasure.metric ? yMeasure.label : undefined,
+        numberFormat: fmt.numberFormat,
+        currencySymbol: fmt.currencySymbol,
         sparkline,
+        comparison,
       },
     };
   }
@@ -591,7 +1058,11 @@ export function executeChartQuery(
   if (config.chartType === 'heatmap') {
     const xCol = resolveColumn(colMap, config.xColumn, 'X-axis column')!;
     const yCol = resolveColumn(colMap, config.yColumn, 'Y-axis column')!;
-    const valCol = resolveColumn(colMap, config.sizeColumn);
+    const valMeasure = config.sizeColumn
+      ? resolveMeasure(colMap, metricMap, config.sizeColumn)
+      : { col: null, metric: null, label: 'Count', numberFormat: 'plain' as const };
+    const effectiveAgg: AggregationType =
+      valMeasure.col || valMeasure.metric ? config.aggregation : 'count';
 
     const xIdent =
       xCol.type === 'date'
@@ -601,22 +1072,48 @@ export function executeChartQuery(
       yCol.type === 'date'
         ? dateBucketExpr(yCol.storageName, config.dateGranularity ?? yCol.dateGranularity ?? 'month')
         : `CAST("${assertSafeStorageColumn(yCol.storageName)}" AS TEXT)`;
-    const valExpr = buildAggregateExpr(valCol ? config.aggregation : 'count', valCol);
 
     const heatWhere = appendCondition(
       where,
       `"${assertSafeStorageColumn(xCol.storageName)}" IS NOT NULL AND "${assertSafeStorageColumn(yCol.storageName)}" IS NOT NULL`,
     );
 
-    const rows = appDb.db
-      .prepare(
-        `SELECT ${xIdent} AS x, ${yIdent} AS y, ${valExpr} AS val
-         FROM "${safeTable}" ${heatWhere}
-         GROUP BY x, y
-         ORDER BY val DESC
-         LIMIT 500`,
-      )
-      .all(...where.params) as Array<{ x: string; y: string; val: number }>;
+    let rows: Array<{ x: string; y: string; val: number }>;
+    if (needsJsExtendedAgg(effectiveAgg, valMeasure) && isExtendedNumericAgg(effectiveAgg)) {
+      const valSql = getRowNumericExpr(valMeasure);
+      const rawRows = appDb.db
+        .prepare(`SELECT ${xIdent} AS x, ${yIdent} AS y, ${valSql} AS v FROM "${safeTable}" ${heatWhere}`)
+        .all(...where.params) as Array<{ x: string; y: string; v: unknown }>;
+      const grouped = new Map<string, { x: string; y: string; vals: number[] }>();
+      for (const r of rawRows) {
+        const n = r.v === null || r.v === undefined ? Number.NaN : Number(r.v);
+        if (!Number.isFinite(n)) continue;
+        const sx = String(r.x);
+        const sy = String(r.y);
+        const key = `${sx}\0${sy}`;
+        let entry = grouped.get(key);
+        if (!entry) {
+          entry = { x: sx, y: sy, vals: [] };
+          grouped.set(key, entry);
+        }
+        entry.vals.push(n);
+      }
+      rows = Array.from(grouped.values())
+        .map((e) => ({ x: e.x, y: e.y, val: computeExtendedAgg(e.vals, effectiveAgg) ?? 0 }))
+        .sort((a, b) => b.val - a.val)
+        .slice(0, 500);
+    } else {
+      const valExpr = buildMeasureAggregateExpr(effectiveAgg, valMeasure);
+      rows = appDb.db
+        .prepare(
+          `SELECT ${xIdent} AS x, ${yIdent} AS y, ${valExpr} AS val
+           FROM "${safeTable}" ${heatWhere}
+           GROUP BY x, y
+           ORDER BY val DESC
+           LIMIT 500`,
+        )
+        .all(...where.params) as Array<{ x: string; y: string; val: number }>;
+    }
 
     const xTotals = new Map<string, number>();
     const yTotals = new Map<string, number>();
@@ -640,6 +1137,7 @@ export function executeChartQuery(
       .filter((r) => xAllowed.has(r.x) && yAllowed.has(r.y))
       .map((r) => ({ x: String(r.x), y: String(r.y), value: roundNum(r.val) }));
 
+    const fmt = measureFormatMeta(effectiveAgg, valMeasure);
     return {
       chartType: 'heatmap',
       filteredRowCount,
@@ -647,14 +1145,110 @@ export function executeChartQuery(
       heatmapX: topX,
       heatmapY: topY,
       heatmapCells,
-      yNumberFormat: valCol?.numberFormat,
-      yCurrencySymbol: valCol?.currencySymbol,
+      yNumberFormat: fmt.numberFormat,
+      yCurrencySymbol: fmt.currencySymbol,
+    };
+  }
+
+  // 5b. Funnel Chart
+  if (config.chartType === 'funnel') {
+    const xCol = resolveColumn(colMap, config.xColumn, 'Funnel stage column')!;
+    const yMeasure = resolveMeasure(colMap, metricMap, config.yColumn);
+    const xExpr = `CAST("${assertSafeStorageColumn(xCol.storageName)}" AS TEXT)`;
+    const funnelWhere = appendCondition(where, `"${assertSafeStorageColumn(xCol.storageName)}" IS NOT NULL`);
+
+    let rawStages: Array<{ stage: string; value: number }>;
+    if (needsJsExtendedAgg(config.aggregation, yMeasure) && isExtendedNumericAgg(config.aggregation)) {
+      const valSql = getRowNumericExpr(yMeasure);
+      const rawRows = appDb.db
+        .prepare(`SELECT ${xExpr} AS stage, ${valSql} AS v FROM "${safeTable}" ${funnelWhere}`)
+        .all(...where.params) as Array<{ stage: string; v: unknown }>;
+      const grouped = new Map<string, number[]>();
+      for (const r of rawRows) {
+        const n = r.v === null || r.v === undefined ? Number.NaN : Number(r.v);
+        if (!Number.isFinite(n)) continue;
+        const st = String(r.stage);
+        let arr = grouped.get(st);
+        if (!arr) {
+          arr = [];
+          grouped.set(st, arr);
+        }
+        arr.push(n);
+      }
+      rawStages = Array.from(grouped.entries())
+        .map(([stage, vals]) => ({
+          stage,
+          value: computeExtendedAgg(vals, config.aggregation as 'median' | 'p90' | 'p95' | 'p99' | 'stddev') ?? 0,
+        }))
+        .sort((a, b) => b.value - a.value)
+        .slice(0, 30);
+    } else {
+      const aggExpr = buildMeasureAggregateExpr(config.aggregation, yMeasure);
+      const rows = appDb.db
+        .prepare(
+          `SELECT ${xExpr} AS stage, ${aggExpr} AS val
+           FROM "${safeTable}" ${funnelWhere}
+           GROUP BY stage
+           ORDER BY val DESC
+           LIMIT 30`,
+        )
+        .all(...where.params) as Array<{ stage: string; val: number }>;
+      rawStages = rows.map((r) => ({ stage: String(r.stage), value: roundNum(r.val) }));
+    }
+
+    const fmt = measureFormatMeta(config.aggregation, yMeasure);
+    return {
+      chartType: 'funnel',
+      filteredRowCount,
+      appliedFilterCount: where.appliedCount,
+      funnelSteps: computeFunnelSteps(rawStages, config.funnelStages),
+      yNumberFormat: fmt.numberFormat,
+      yCurrencySymbol: fmt.currencySymbol,
+    };
+  }
+
+  // 5c. Cohort Retention Matrix
+  if (config.chartType === 'cohort') {
+    const xCol = resolveColumn(colMap, config.xColumn, 'Cohort date column')!;
+    const entityCol = resolveColumn(
+      colMap,
+      config.cohortEntityColumn ?? config.seriesColumn,
+      'Cohort entity / user column',
+    )!;
+    const rawGran = config.dateGranularity ?? xCol.dateGranularity ?? 'month';
+    const periodUnit: 'day' | 'week' | 'month' =
+      rawGran === 'day' || rawGran === 'week' ? rawGran : 'month';
+    const dExpr = dateBucketExpr(xCol.storageName, periodUnit);
+    const eExpr = `CAST("${assertSafeStorageColumn(entityCol.storageName)}" AS TEXT)`;
+    const cohortWhere = appendCondition(
+      where,
+      `"${assertSafeStorageColumn(xCol.storageName)}" IS NOT NULL AND "${assertSafeStorageColumn(entityCol.storageName)}" IS NOT NULL`,
+    );
+
+    const pairRows = appDb.db
+      .prepare(
+        `SELECT DISTINCT ${eExpr} AS entity, ${dExpr} AS period
+         FROM "${safeTable}" ${cohortWhere}
+         LIMIT 250000`,
+      )
+      .all(...where.params) as Array<{ entity: string; period: string }>;
+
+    const maxPeriods = Math.max(1, Math.min(24, config.cohortMaxPeriods ?? 12));
+    return {
+      chartType: 'cohort',
+      filteredRowCount,
+      appliedFilterCount: where.appliedCount,
+      cohortData: computeCohortRetention(
+        pairRows.map((r) => ({ entity: String(r.entity), period: String(r.period) })),
+        periodUnit,
+        maxPeriods,
+      ),
     };
   }
 
   // 6. Grouped Categorical / Time-Series / Pie / Donut
   const xCol = resolveColumn(colMap, config.xColumn, 'X-axis / Category column')!;
-  const yCol = resolveColumn(colMap, config.yColumn);
+  const yMeasure = resolveMeasure(colMap, metricMap, config.yColumn);
   const seriesCol = resolveColumn(colMap, config.seriesColumn);
 
   const isDateX = xCol.type === 'date';
@@ -669,26 +1263,59 @@ export function executeChartQuery(
 
   // 6a. Pie / Donut
   if (config.chartType === 'pie' || config.chartType === 'donut') {
-    const aggExpr = buildAggregateExpr(config.aggregation, yCol);
-    const orderSql =
-      sortBy === 'x_asc'
-        ? 'ORDER BY x ASC'
-        : sortBy === 'x_desc'
-          ? 'ORDER BY x DESC'
-          : sortBy === 'y_asc'
-            ? 'ORDER BY y ASC'
-            : 'ORDER BY y DESC';
+    let rows: Array<{ x: string; y: number }>;
+    if (needsJsExtendedAgg(config.aggregation, yMeasure) && isExtendedNumericAgg(config.aggregation)) {
+      const valSql = getRowNumericExpr(yMeasure);
+      const rawRows = appDb.db
+        .prepare(`SELECT ${xExpr} AS x, ${valSql} AS v FROM "${safeTable}" ${groupWhere}`)
+        .all(...where.params) as Array<{ x: string; v: unknown }>;
+      const grouped = new Map<string, number[]>();
+      for (const r of rawRows) {
+        const n = r.v === null || r.v === undefined ? Number.NaN : Number(r.v);
+        if (!Number.isFinite(n)) continue;
+        const key = String(r.x);
+        let arr = grouped.get(key);
+        if (!arr) {
+          arr = [];
+          grouped.set(key, arr);
+        }
+        arr.push(n);
+      }
+      rows = Array.from(grouped.entries())
+        .map(([x, vals]) => ({
+          x,
+          y: computeExtendedAgg(vals, config.aggregation as 'median' | 'p90' | 'p95' | 'p99' | 'stddev') ?? 0,
+        }))
+        .sort((a, b) => {
+          if (sortBy === 'x_asc') return a.x.localeCompare(b.x);
+          if (sortBy === 'x_desc') return b.x.localeCompare(a.x);
+          if (sortBy === 'y_asc') return a.y - b.y;
+          return b.y - a.y;
+        })
+        .slice(0, limit);
+    } else {
+      const aggExpr = buildMeasureAggregateExpr(config.aggregation, yMeasure);
+      const orderSql =
+        sortBy === 'x_asc'
+          ? 'ORDER BY x ASC'
+          : sortBy === 'x_desc'
+            ? 'ORDER BY x DESC'
+            : sortBy === 'y_asc'
+              ? 'ORDER BY y ASC'
+              : 'ORDER BY y DESC';
 
-    const rows = appDb.db
-      .prepare(
-        `SELECT ${xExpr} AS x, ${aggExpr} AS y
-         FROM "${safeTable}" ${groupWhere}
-         GROUP BY x
-         ${orderSql}
-         LIMIT ?`,
-      )
-      .all(...where.params, limit) as Array<{ x: string; y: number }>;
+      rows = appDb.db
+        .prepare(
+          `SELECT ${xExpr} AS x, ${aggExpr} AS y
+           FROM "${safeTable}" ${groupWhere}
+           GROUP BY x
+           ${orderSql}
+           LIMIT ?`,
+        )
+        .all(...where.params, limit) as Array<{ x: string; y: number }>;
+    }
 
+    const fmt = measureFormatMeta(config.aggregation, yMeasure);
     return {
       chartType: config.chartType,
       filteredRowCount,
@@ -696,27 +1323,54 @@ export function executeChartQuery(
       pieData: rows
         .map((r) => ({ name: String(r.x), value: roundNum(r.y) }))
         .filter((d) => d.value > 0),
-      yNumberFormat: config.aggregation === 'count' ? 'plain' : yCol?.numberFormat,
-      yCurrencySymbol: config.aggregation === 'count' ? undefined : yCol?.currencySymbol,
+      yNumberFormat: fmt.numberFormat,
+      yCurrencySymbol: fmt.currencySymbol,
     };
   }
 
   // 6b. Split by Series Column (Multi-Series Line, Stacked Bar, Stacked Area, Grouped Bar)
   if (seriesCol && seriesCol.name !== xCol.name) {
-    const aggExpr = buildAggregateExpr(config.aggregation, yCol);
     const sIdent = `CAST("${assertSafeStorageColumn(seriesCol.storageName)}" AS TEXT)`;
     const seriesWhere = appendCondition(
       where,
       `"${assertSafeStorageColumn(xCol.storageName)}" IS NOT NULL AND "${assertSafeStorageColumn(seriesCol.storageName)}" IS NOT NULL`,
     );
 
-    const rows = appDb.db
-      .prepare(
-        `SELECT ${xExpr} AS x, ${sIdent} AS series, ${aggExpr} AS y
-         FROM "${safeTable}" ${seriesWhere}
-         GROUP BY x, series`,
-      )
-      .all(...where.params) as Array<{ x: string; series: string; y: number }>;
+    let rows: Array<{ x: string; series: string; y: number }>;
+    if (needsJsExtendedAgg(config.aggregation, yMeasure) && isExtendedNumericAgg(config.aggregation)) {
+      const valSql = getRowNumericExpr(yMeasure);
+      const rawRows = appDb.db
+        .prepare(`SELECT ${xExpr} AS x, ${sIdent} AS series, ${valSql} AS v FROM "${safeTable}" ${seriesWhere}`)
+        .all(...where.params) as Array<{ x: string; series: string; v: unknown }>;
+      const grouped = new Map<string, { x: string; series: string; vals: number[] }>();
+      for (const r of rawRows) {
+        const n = r.v === null || r.v === undefined ? Number.NaN : Number(r.v);
+        if (!Number.isFinite(n)) continue;
+        const sx = String(r.x);
+        const ss = String(r.series);
+        const key = `${sx}\0${ss}`;
+        let entry = grouped.get(key);
+        if (!entry) {
+          entry = { x: sx, series: ss, vals: [] };
+          grouped.set(key, entry);
+        }
+        entry.vals.push(n);
+      }
+      rows = Array.from(grouped.values()).map((e) => ({
+        x: e.x,
+        series: e.series,
+        y: computeExtendedAgg(e.vals, config.aggregation as 'median' | 'p90' | 'p95' | 'p99' | 'stddev') ?? 0,
+      }));
+    } else {
+      const aggExpr = buildMeasureAggregateExpr(config.aggregation, yMeasure);
+      rows = appDb.db
+        .prepare(
+          `SELECT ${xExpr} AS x, ${sIdent} AS series, ${aggExpr} AS y
+           FROM "${safeTable}" ${seriesWhere}
+           GROUP BY x, series`,
+        )
+        .all(...where.params) as Array<{ x: string; series: string; y: number }>;
+    }
 
     const xTotals = new Map<string, number>();
     const sTotals = new Map<string, number>();
@@ -751,62 +1405,153 @@ export function executeChartQuery(
       values: categories.map((cat) => cellMap.get(`${cat}\0${sName}`) ?? 0),
     }));
 
-    return {
+    const fmt = measureFormatMeta(config.aggregation, yMeasure);
+    return applyWindowTransform(
+      {
+        chartType: config.chartType,
+        filteredRowCount,
+        appliedFilterCount: where.appliedCount,
+        categories,
+        series,
+        yNumberFormat: fmt.numberFormat,
+        yCurrencySymbol: fmt.currencySymbol,
+      },
+      config,
+    );
+  }
+
+  // 6c. Multi-Y columns (or Single Series)
+  const resolvedYMeasures: ResolvedMeasure[] =
+    config.yColumns && config.yColumns.length > 0
+      ? config.yColumns.map((name) =>
+          resolveMeasure(colMap, metricMap, name, `Y-axis column "${name}"`),
+        )
+      : [yMeasure];
+
+  const anyJsExt = resolvedYMeasures.some((m) => needsJsExtendedAgg(config.aggregation, m));
+  let categories: string[];
+  let series: CategoricalSeriesData[];
+
+  if (!anyJsExt) {
+    const selectYExprs = resolvedYMeasures.map(
+      (m, idx) => `${buildMeasureAggregateExpr(config.aggregation, m)} AS y_${idx}`,
+    );
+    const orderSql =
+      sortBy === 'x_asc'
+        ? 'ORDER BY x ASC'
+        : sortBy === 'x_desc'
+          ? 'ORDER BY x DESC'
+          : sortBy === 'y_asc'
+            ? 'ORDER BY y_0 ASC'
+            : 'ORDER BY y_0 DESC';
+
+    const rows = appDb.db
+      .prepare(
+        `SELECT ${xExpr} AS x, ${selectYExprs.join(', ')}
+         FROM "${safeTable}" ${groupWhere}
+         GROUP BY x
+         ${orderSql}
+         LIMIT ?`,
+      )
+      .all(...where.params, limit) as Array<Record<string, unknown>>;
+
+    categories = rows.map((r) => String(r.x));
+    series = resolvedYMeasures.map((m, idx) => ({
+      name: m.label,
+      values: rows.map((r) => {
+        const val = r[`y_${idx}`];
+        return val === null || val === undefined ? null : roundNum(val);
+      }),
+    }));
+  } else {
+    // At least one measure requires JS extended agg (median/p90/p95/p99/stddev)
+    const perMeasureMaps: Array<Map<string, number | null>> = resolvedYMeasures.map(() => new Map());
+    const allCats = new Set<string>();
+
+    // Batch non-extended measures in a single SQL query if any exist
+    const sqlMeasureIndices: number[] = [];
+    const extMeasureIndices: number[] = [];
+    resolvedYMeasures.forEach((m, idx) => {
+      if (needsJsExtendedAgg(config.aggregation, m)) extMeasureIndices.push(idx);
+      else sqlMeasureIndices.push(idx);
+    });
+
+    if (sqlMeasureIndices.length > 0) {
+      const sel = sqlMeasureIndices.map(
+        (idx) => `${buildMeasureAggregateExpr(config.aggregation, resolvedYMeasures[idx]!)} AS y_${idx}`,
+      );
+      const sqlRows = appDb.db
+        .prepare(`SELECT ${xExpr} AS x, ${sel.join(', ')} FROM "${safeTable}" ${groupWhere} GROUP BY x`)
+        .all(...where.params) as Array<Record<string, unknown>>;
+      for (const r of sqlRows) {
+        const k = String(r.x);
+        allCats.add(k);
+        for (const idx of sqlMeasureIndices) {
+          const val = r[`y_${idx}`];
+          perMeasureMaps[idx]!.set(k, val === null || val === undefined ? null : roundNum(val));
+        }
+      }
+    }
+
+    if (extMeasureIndices.length > 0 && isExtendedNumericAgg(config.aggregation)) {
+      const sel = extMeasureIndices.map(
+        (idx) => `${getRowNumericExpr(resolvedYMeasures[idx]!)} AS v_${idx}`,
+      );
+      const rawRows = appDb.db
+        .prepare(`SELECT ${xExpr} AS x, ${sel.join(', ')} FROM "${safeTable}" ${groupWhere}`)
+        .all(...where.params) as Array<Record<string, unknown>>;
+      const buckets = new Map<string, number[][]>();
+      for (const r of rawRows) {
+        const k = String(r.x);
+        allCats.add(k);
+        let arrs = buckets.get(k);
+        if (!arrs) {
+          arrs = extMeasureIndices.map(() => []);
+          buckets.set(k, arrs);
+        }
+        extMeasureIndices.forEach((mIdx, pos) => {
+          const raw = r[`v_${mIdx}`];
+          const n = raw === null || raw === undefined ? Number.NaN : Number(raw);
+          if (Number.isFinite(n)) arrs![pos]!.push(n);
+        });
+      }
+      for (const [k, arrs] of buckets.entries()) {
+        extMeasureIndices.forEach((mIdx, pos) => {
+          perMeasureMaps[mIdx]!.set(k, computeExtendedAgg(arrs[pos]!, config.aggregation as 'median' | 'p90' | 'p95' | 'p99' | 'stddev'));
+        });
+      }
+    }
+
+    const sortedCats = Array.from(allCats)
+      .sort((a, b) => {
+        if (sortBy === 'x_asc') return a.localeCompare(b);
+        if (sortBy === 'x_desc') return b.localeCompare(a);
+        const va = perMeasureMaps[0]!.get(a) ?? -Infinity;
+        const vb = perMeasureMaps[0]!.get(b) ?? -Infinity;
+        if (sortBy === 'y_asc') return va - vb;
+        return vb - va;
+      })
+      .slice(0, limit);
+
+    categories = sortedCats;
+    series = resolvedYMeasures.map((m, idx) => ({
+      name: m.label,
+      values: sortedCats.map((cat) => perMeasureMaps[idx]!.get(cat) ?? null),
+    }));
+  }
+
+  const primaryMeasure = resolvedYMeasures[0]!;
+  const fmt = measureFormatMeta(config.aggregation, primaryMeasure);
+  return applyWindowTransform(
+    {
       chartType: config.chartType,
       filteredRowCount,
       appliedFilterCount: where.appliedCount,
       categories,
       series,
-      yNumberFormat: config.aggregation === 'count' ? 'plain' : yCol?.numberFormat,
-      yCurrencySymbol: config.aggregation === 'count' ? undefined : yCol?.currencySymbol,
-    };
-  }
-
-  // 6c. Multi-Y columns (or Single Series)
-  const resolvedYCols: Array<ColumnProfile | null> =
-    config.yColumns && config.yColumns.length > 0
-      ? config.yColumns.map((name) => resolveColumn(colMap, name, `Y-axis column "${name}"`))
-      : [yCol];
-
-  const selectYExprs = resolvedYCols.map(
-    (col, idx) => `${buildAggregateExpr(config.aggregation, col)} AS y_${idx}`,
+      yNumberFormat: fmt.numberFormat,
+      yCurrencySymbol: fmt.currencySymbol,
+    },
+    config,
   );
-  const orderSql =
-    sortBy === 'x_asc'
-      ? 'ORDER BY x ASC'
-      : sortBy === 'x_desc'
-        ? 'ORDER BY x DESC'
-        : sortBy === 'y_asc'
-          ? 'ORDER BY y_0 ASC'
-          : 'ORDER BY y_0 DESC';
-
-  const rows = appDb.db
-    .prepare(
-      `SELECT ${xExpr} AS x, ${selectYExprs.join(', ')}
-       FROM "${safeTable}" ${groupWhere}
-       GROUP BY x
-       ${orderSql}
-       LIMIT ?`,
-    )
-    .all(...where.params, limit) as Array<Record<string, unknown>>;
-
-  const categories = rows.map((r) => String(r.x));
-  const series: CategoricalSeriesData[] = resolvedYCols.map((col, idx) => ({
-    name: col ? col.name : 'Count',
-    values: rows.map((r) => {
-      const val = r[`y_${idx}`];
-      return val === null || val === undefined ? null : roundNum(val);
-    }),
-  }));
-
-  const primaryY = resolvedYCols[0] ?? null;
-  return {
-    chartType: config.chartType,
-    filteredRowCount,
-    appliedFilterCount: where.appliedCount,
-    categories,
-    series,
-    yNumberFormat: config.aggregation === 'count' ? 'plain' : primaryY?.numberFormat,
-    yCurrencySymbol: config.aggregation === 'count' ? undefined : primaryY?.currencySymbol,
-  };
 }

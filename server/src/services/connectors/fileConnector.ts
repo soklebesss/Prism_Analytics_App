@@ -1,13 +1,21 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { parse as parseCsvSync } from 'csv-parse/sync';
 import ExcelJS from 'exceljs';
 import type { DataPreviewResult } from '@prism/shared';
+import { runPythonModule } from '../curation/pythonBridge.js';
+import { getSharedDuckDbWorker } from '../duckdbBridge.js';
 
 export interface ParsedFileResult {
-  fileType: 'csv' | 'xlsx' | 'json';
+  fileType: 'csv' | 'xlsx' | 'json' | 'parquet' | 'duckdb';
   rows: Record<string, unknown>[];
   delimiter?: string;
   sheets?: string[];
   selectedSheet?: string;
+  tables?: string[];
+  selectedTable?: string;
 }
 
 export function detectCsvDelimiter(text: string): string {
@@ -277,8 +285,10 @@ export function parseJsonText(
   return arr.slice(0, limit).map(flattenRecord);
 }
 
-export function detectFileType(fileName: string): 'csv' | 'xlsx' | 'json' {
+export function detectFileType(fileName: string): 'csv' | 'xlsx' | 'json' | 'parquet' | 'duckdb' {
   const lower = fileName.toLowerCase();
+  if (lower.endsWith('.duckdb')) return 'duckdb';
+  if (lower.endsWith('.parquet') || lower.endsWith('.pq')) return 'parquet';
   if (lower.endsWith('.xlsx')) return 'xlsx';
   if (lower.endsWith('.json') || lower.endsWith('.ndjson') || lower.endsWith('.jsonl')) {
     return 'json';
@@ -289,7 +299,116 @@ export function detectFileType(fileName: string): 'csv' | 'xlsx' | 'json' {
   if (lower.endsWith('.xls')) {
     throw new Error('Legacy .xls binary files are not supported. Please save as .xlsx or .csv.');
   }
-  throw new Error('Unsupported file type. Supported formats: .csv, .tsv, .xlsx, .json.');
+  throw new Error('Unsupported file type. Supported formats: .csv, .tsv, .xlsx, .json, .parquet, .duckdb.');
+}
+
+export async function exportDuckDbTableToTempParquet(
+  duckdbFilePath: string,
+  tableName?: string,
+): Promise<{ tempParquetPath: string; selectedTable: string; tables: string[]; rowCount: number }> {
+  const tmpDir = path.join(os.tmpdir(), 'prism-duckdb-import');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const tempParquetPath = path.join(
+    tmpDir,
+    `duckdb_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.parquet`,
+  );
+  const worker = getSharedDuckDbWorker();
+  try {
+    const res = await worker.exportDuckDbTableToParquet({
+      duckdbPath: duckdbFilePath,
+      tableName,
+      outputPath: tempParquetPath,
+    });
+    return {
+      tempParquetPath,
+      selectedTable: res.selectedTable,
+      tables: res.tables,
+      rowCount: res.rowCount,
+    };
+  } catch (err) {
+    fs.rmSync(tempParquetPath, { force: true });
+    throw err;
+  }
+}
+
+async function parseParquetPath(
+  filePath: string,
+  maxRows = 200000,
+): Promise<Record<string, unknown>[]> {
+  const exec = await runPythonModule(
+    'verifier.py',
+    ['--export-rows', '--file', filePath, '--limit', String(Math.max(1, maxRows))],
+    { timeoutMs: 60_000 },
+  );
+  if (exec.exitCode !== 0) {
+    throw new Error(`Failed to read Parquet file: ${exec.stderr || exec.stdout}`);
+  }
+  const trimmed = exec.stdout.trim();
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start === -1 || end === -1) {
+    throw new Error('Unexpected Parquet reader response.');
+  }
+  const parsed = JSON.parse(trimmed.slice(start, end + 1)) as { rows?: Record<string, unknown>[] };
+  const rows = parsed.rows ?? [];
+  if (rows.length === 0) {
+    throw new Error('Parquet file contains no data rows.');
+  }
+  return rows;
+}
+
+export async function parseUploadedFilePath(
+  fileName: string,
+  filePath: string,
+  options: { sheetName?: string; jsonPath?: string; delimiter?: string; maxRows?: number } = {},
+): Promise<ParsedFileResult> {
+  const fileType = detectFileType(fileName);
+
+  if (fileType === 'parquet') {
+    const rows = await parseParquetPath(filePath, options.maxRows ?? 200000);
+    return { fileType: 'parquet', rows };
+  }
+
+  const buffer = fs.readFileSync(filePath);
+  return parseUploadedFile(fileName, buffer, options);
+}
+
+export async function inspectUploadedFilePath(
+  fileName: string,
+  filePath: string,
+  options: { sheetName?: string; tableName?: string; jsonPath?: string; delimiter?: string } = {},
+): Promise<DataPreviewResult> {
+  const fileType = detectFileType(fileName);
+  if (fileType === 'duckdb') {
+    const worker = getSharedDuckDbWorker();
+    const inspected = await worker.inspectDuckDbFile({
+      duckdbPath: filePath,
+      tableName: options.tableName,
+      maxRows: 25,
+    });
+    return {
+      columns: inspected.columns,
+      rows: inspected.rows,
+      totalPreviewRows: inspected.totalPreviewRows,
+      detectedFormat: 'duckdb',
+      tables: inspected.tables,
+      selectedTable: inspected.selectedTable,
+    };
+  }
+
+  const parsed = await parseUploadedFilePath(fileName, filePath, {
+    ...options,
+    maxRows: 25,
+  });
+  const columns = parsed.rows[0] ? Object.keys(parsed.rows[0]) : [];
+  return {
+    columns,
+    rows: parsed.rows.slice(0, 25),
+    totalPreviewRows: parsed.rows.length,
+    detectedFormat: parsed.fileType,
+    sheets: parsed.sheets,
+    selectedSheet: parsed.selectedSheet,
+  };
 }
 
 export async function parseUploadedFile(
@@ -298,6 +417,17 @@ export async function parseUploadedFile(
   options: { sheetName?: string; jsonPath?: string; delimiter?: string; maxRows?: number } = {},
 ): Promise<ParsedFileResult> {
   const fileType = detectFileType(fileName);
+
+  if (fileType === 'parquet') {
+    const tmpPath = path.join(os.tmpdir(), `prism_pq_${crypto.randomBytes(8).toString('hex')}.parquet`);
+    fs.writeFileSync(tmpPath, buffer);
+    try {
+      const rows = await parseParquetPath(tmpPath, options.maxRows ?? 200000);
+      return { fileType: 'parquet', rows };
+    } finally {
+      fs.rmSync(tmpPath, { force: true });
+    }
+  }
 
   if (fileType === 'csv') {
     const { rows, delimiter } = parseCsvText(buffer.toString('utf8'), {

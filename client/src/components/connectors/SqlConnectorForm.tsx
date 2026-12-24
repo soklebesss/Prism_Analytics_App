@@ -1,15 +1,22 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   Database,
   Eye,
+  KeyRound,
   Loader2,
   Lock,
   PlugZap,
   Upload,
 } from 'lucide-react';
-import type { DataPreviewResult, DatasetDetail, SqlEngine, SqlTableInfo } from '@prism/shared';
+import type {
+  DataPreviewResult,
+  DatasetDetail,
+  SavedConnectionPublic,
+  SqlEngine,
+  SqlTableInfo,
+} from '@prism/shared';
 import { api, type SqlConnectionPayload } from '../../api/client';
 import { DataPreviewTableMini } from './DataPreviewTableMini';
 
@@ -22,6 +29,19 @@ export function SqlConnectorForm({ onSuccess, onCancel }: SqlConnectorFormProps)
   const sqliteFileRef = useRef<HTMLInputElement | null>(null);
   const [engine, setEngine] = useState<SqlEngine>('postgres');
   const [useUri, setUseUri] = useState(false);
+  const [savedConnections, setSavedConnections] = useState<SavedConnectionPublic[]>([]);
+  const [selectedConnectionId, setSelectedConnectionId] = useState('');
+
+  useEffect(() => {
+    api
+      .listConnections()
+      .then((list) =>
+        setSavedConnections(
+          list.filter((c) => c.kind === 'postgres' || c.kind === 'mysql' || c.kind === 'sqlite'),
+        ),
+      )
+      .catch(() => {});
+  }, []);
 
   // Remote SQL credentials
   const [connectionString, setConnectionString] = useState('');
@@ -55,6 +75,7 @@ export function SqlConnectorForm({ onSuccess, onCancel }: SqlConnectorFormProps)
 
   function switchEngine(next: SqlEngine) {
     setEngine(next);
+    setSelectedConnectionId('');
     setPort(next === 'postgres' ? '5432' : next === 'mysql' ? '3306' : '');
     setTables([]);
     setSelectedTableKey('');
@@ -63,7 +84,27 @@ export function SqlConnectorForm({ onSuccess, onCancel }: SqlConnectorFormProps)
     setError(null);
   }
 
+  function handleSelectSavedConnection(connId: string) {
+    setSelectedConnectionId(connId);
+    setTables([]);
+    setSelectedTableKey('');
+    setConnectedOk(false);
+    setPreview(null);
+    setError(null);
+    if (!connId) return;
+    const found = savedConnections.find((c) => c.id === connId);
+    if (found && (found.kind === 'postgres' || found.kind === 'mysql' || found.kind === 'sqlite')) {
+      setEngine(found.kind);
+    }
+  }
+
   function buildConnectionPayload(): SqlConnectionPayload {
+    if (selectedConnectionId) {
+      return {
+        engine,
+        connectionId: selectedConnectionId,
+      };
+    }
     if (engine === 'sqlite') {
       return {
         engine: 'sqlite',
@@ -185,12 +226,49 @@ export function SqlConnectorForm({ onSuccess, onCancel }: SqlConnectorFormProps)
   }
 
   const canPreviewOrConnect =
-    (engine !== 'sqlite' || Boolean(uploadedSqliteFile || sqlitePath.trim())) &&
+    (Boolean(selectedConnectionId) ||
+      engine !== 'sqlite' ||
+      Boolean(uploadedSqliteFile || sqlitePath.trim())) &&
     (mode === 'query' ? sqlQuery.trim().length > 0 : Boolean(selectedTableKey));
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
+      {/* Optional Saved Connections Vault Picker */}
+      {savedConnections.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-indigo-200/80 bg-indigo-50/50 px-3.5 py-2.5 dark:border-indigo-900/60 dark:bg-indigo-950/30">
+          <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-800 dark:text-indigo-300">
+            <KeyRound className="h-3.5 w-3.5" />
+            <span>Saved Vault Connection</span>
+          </label>
+          <select
+            value={selectedConnectionId}
+            onChange={(e) => handleSelectSavedConnection(e.target.value)}
+            className="min-w-[220px] flex-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-indigo-800 dark:bg-slate-950 dark:text-white"
+          >
+            <option value="">Manual credentials (one-off)</option>
+            {savedConnections.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name} — {c.summary}
+              </option>
+            ))}
+          </select>
+          {selectedConnectionId && (
+            <button
+              type="button"
+              onClick={() => void handleTestConnection()}
+              disabled={testing}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
+              <span>Load Tables</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Engine Selector */}
+      {!selectedConnectionId && (
+      <>
       <div className="grid grid-cols-3 gap-2 rounded-xl bg-slate-100 p-1 dark:bg-slate-800/80">
         {(
           [
@@ -392,6 +470,8 @@ export function SqlConnectorForm({ onSuccess, onCancel }: SqlConnectorFormProps)
             </button>
           </div>
         </div>
+      )}
+      </>
       )}
 
       {/* Table Picker vs Custom SQL */}

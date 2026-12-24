@@ -1,32 +1,44 @@
 import type { ReactNode } from 'react';
 import {
+  Bell,
+  BookOpen,
   Database,
   FileSpreadsheet,
   Globe,
+  Layers,
   LayoutDashboard,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Settings,
+  Sparkles,
   Sun,
+  Terminal,
 } from 'lucide-react';
-import type { DashboardSummary, DatasetSummary } from '@prism/shared';
+import type { AiSettingsPublic, DashboardSummary, DatasetSummary } from '@prism/shared';
 
 export type ActiveRoute =
   | { kind: 'home' }
   | { kind: 'dataset'; id: string }
-  | { kind: 'dashboard'; id: string };
+  | { kind: 'dashboard'; id: string }
+  | { kind: 'ask' }
+  | { kind: 'querylab' }
+  | { kind: 'recipes' }
+  | { kind: 'automations' }
+  | { kind: 'settings' };
 
 interface AppShellProps {
   datasets: DatasetSummary[];
   dashboards: DashboardSummary[];
+  aiSettings?: AiSettingsPublic | null;
   route: ActiveRoute;
   theme: 'light' | 'dark';
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
   onNavigate: (route: ActiveRoute) => void;
-  onOpenConnect: (tab?: 'file' | 'url' | 'sql') => void;
+  onOpenConnect: (tab?: 'file' | 'url' | 'sql' | 'curate') => void;
   onCreateDashboard: () => void;
   children: ReactNode;
 }
@@ -34,6 +46,7 @@ interface AppShellProps {
 function SourceIcon({ type }: { type: DatasetSummary['sourceType'] }) {
   if (type === 'file') return <FileSpreadsheet className="h-4 w-4 shrink-0 text-emerald-500" />;
   if (type === 'url') return <Globe className="h-4 w-4 shrink-0 text-rose-500" />;
+  if (type === 'virtual') return <Layers className="h-4 w-4 shrink-0 text-violet-500" />;
   return <Database className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />;
 }
 
@@ -46,6 +59,7 @@ function formatCompactCount(n: number): string {
 export function AppShell({
   datasets,
   dashboards,
+  aiSettings,
   route,
   theme,
   sidebarCollapsed,
@@ -102,8 +116,8 @@ export function AppShell({
           </button>
         </div>
 
-        {/* Connect CTA */}
-        <div className="p-3">
+        {/* Connect CTA & Query Lab */}
+        <div className="space-y-1.5 p-3">
           <button
             type="button"
             onClick={() => onOpenConnect('file')}
@@ -114,6 +128,70 @@ export function AppShell({
           >
             <Plus className="h-4 w-4 shrink-0" />
             {!sidebarCollapsed && <span>Connect Data</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate({ kind: 'ask' })}
+            className={`flex w-full items-center gap-2 rounded-xl border font-medium transition ${
+              sidebarCollapsed ? 'h-9 justify-center px-0' : 'px-3 py-1.5 text-xs'
+            } ${
+              route.kind === 'ask'
+                ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-500/70 dark:bg-indigo-950/60 dark:text-indigo-300'
+                : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+            title="Ask Your Data Copilot (Zero-Hallucination SQL & Charts)"
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+            {!sidebarCollapsed && <span>Ask Your Data</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate({ kind: 'querylab' })}
+            className={`flex w-full items-center gap-2 rounded-xl border font-medium transition ${
+              sidebarCollapsed ? 'h-9 justify-center px-0' : 'px-3 py-1.5 text-xs'
+            } ${
+              route.kind === 'querylab'
+                ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-500/70 dark:bg-indigo-950/60 dark:text-indigo-300'
+                : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+            title="SQL / DuckDB Query Lab & Multi-Dataset Joins"
+          >
+            <Terminal className="h-3.5 w-3.5 shrink-0" />
+            {!sidebarCollapsed && <span>SQL Query Lab</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate({ kind: 'recipes' })}
+            className={`flex w-full items-center gap-2 rounded-xl border font-medium transition ${
+              sidebarCollapsed ? 'h-9 justify-center px-0' : 'px-3 py-1.5 text-xs'
+            } ${
+              route.kind === 'recipes'
+                ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-500/70 dark:bg-indigo-950/60 dark:text-indigo-300'
+                : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+            title="Reusable Zero-Token Curation Recipes"
+          >
+            <BookOpen className="h-3.5 w-3.5 shrink-0" />
+            {!sidebarCollapsed && <span>Curation Recipes</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate({ kind: 'automations' })}
+            className={`flex w-full items-center gap-2 rounded-xl border font-medium transition ${
+              sidebarCollapsed ? 'h-9 justify-center px-0' : 'px-3 py-1.5 text-xs'
+            } ${
+              route.kind === 'automations'
+                ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-500/70 dark:bg-indigo-950/60 dark:text-indigo-300'
+                : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+            title="Scheduled Refreshes & Metric Alerts"
+          >
+            <Bell className="h-3.5 w-3.5 shrink-0" />
+            {!sidebarCollapsed && <span>Schedules &amp; Alerts</span>}
           </button>
         </div>
 
@@ -234,7 +312,30 @@ export function AppShell({
         </div>
 
         {/* Footer */}
-        <div className="border-t border-slate-200/80 p-2.5 dark:border-slate-800">
+        <div className="space-y-1 border-t border-slate-200/80 p-2.5 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => onNavigate({ kind: 'settings' })}
+            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+              sidebarCollapsed ? 'justify-center' : 'justify-between'
+            } ${
+              route.kind === 'settings'
+                ? 'bg-indigo-50 font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+            title="Workspace, AI & Connections Settings"
+          >
+            <span className="flex items-center gap-2">
+              <Settings className="h-4 w-4 shrink-0" />
+              {!sidebarCollapsed && <span>Settings</span>}
+            </span>
+            {!sidebarCollapsed && aiSettings && (
+              <span className="max-w-[92px] truncate rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold capitalize text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                {aiSettings.provider === 'custom_openai' ? 'custom' : aiSettings.provider}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={onToggleTheme}

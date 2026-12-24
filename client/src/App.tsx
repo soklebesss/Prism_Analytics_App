@@ -1,15 +1,33 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
-import type { DashboardDetail, DashboardSummary, DatasetDetail, DatasetSummary } from '@prism/shared';
+import type {
+  AiSettingsPublic,
+  DashboardDetail,
+  DashboardSummary,
+  DatasetDetail,
+  DatasetSummary,
+  WorkspaceSettings,
+} from '@prism/shared';
 import { api } from './api/client';
+import { setWorkspaceFormatting } from './components/charts/formatters';
 import { AppShell, type ActiveRoute } from './components/layout/AppShell';
 import { EmptyWorkspace } from './components/layout/EmptyWorkspace';
 import { ConnectDataModal, type ConnectorTab } from './components/connectors/ConnectDataModal';
 import { DatasetWorkspace } from './components/datasets/DatasetWorkspace';
 import { DashboardView } from './components/dashboards/DashboardView';
+import { AskDataView } from './components/ai/AskDataView';
+import { QueryLabView } from './components/querylab/QueryLabView';
+import { RecipesView } from './components/curation/RecipesView';
+import { AutomationView } from './components/automation/AutomationView';
+import { SettingsView } from './components/settings/SettingsView';
 
 function parseHashRoute(): ActiveRoute {
   const hash = window.location.hash.replace(/^#/, '');
+  if (hash === '/settings' || hash.startsWith('/settings?')) return { kind: 'settings' };
+  if (hash === '/ask' || hash.startsWith('/ask?')) return { kind: 'ask' };
+  if (hash === '/query-lab' || hash.startsWith('/query-lab?')) return { kind: 'querylab' };
+  if (hash === '/recipes' || hash.startsWith('/recipes?')) return { kind: 'recipes' };
+  if (hash === '/automations' || hash.startsWith('/automations?')) return { kind: 'automations' };
   const dsMatch = hash.match(/^\/datasets\/([^/?#]+)/);
   if (dsMatch?.[1]) return { kind: 'dataset', id: decodeURIComponent(dsMatch[1]) };
   const dbMatch = hash.match(/^\/dashboards\/([^/?#]+)/);
@@ -19,11 +37,21 @@ function parseHashRoute(): ActiveRoute {
 
 function writeHashRoute(route: ActiveRoute) {
   const target =
-    route.kind === 'dataset'
-      ? `#/datasets/${encodeURIComponent(route.id)}`
-      : route.kind === 'dashboard'
-        ? `#/dashboards/${encodeURIComponent(route.id)}`
-        : '#/';
+    route.kind === 'settings'
+      ? '#/settings'
+      : route.kind === 'ask'
+        ? '#/ask'
+        : route.kind === 'querylab'
+        ? '#/query-lab'
+        : route.kind === 'recipes'
+          ? '#/recipes'
+          : route.kind === 'automations'
+            ? '#/automations'
+            : route.kind === 'dataset'
+              ? `#/datasets/${encodeURIComponent(route.id)}`
+              : route.kind === 'dashboard'
+                ? `#/dashboards/${encodeURIComponent(route.id)}`
+                : '#/';
   if (window.location.hash !== target) {
     window.location.hash = target;
   }
@@ -32,6 +60,8 @@ function writeHashRoute(route: ActiveRoute) {
 export function App() {
   const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
   const [dashboards, setDashboards] = useState<DashboardSummary[]>([]);
+  const [aiSettings, setAiSettings] = useState<AiSettingsPublic | null>(null);
+  const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettings | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(true);
   const [route, setRoute] = useState<ActiveRoute>(() => parseHashRoute());
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -76,9 +106,19 @@ export function App() {
 
   const refreshLists = useCallback(async () => {
     try {
-      const [dsList, dbList] = await Promise.all([api.listDatasets(), api.listDashboards()]);
+      const [dsList, dbList, aiRes, wsRes] = await Promise.all([
+        api.listDatasets(),
+        api.listDashboards(),
+        api.getAiSettings().catch(() => null),
+        api.getWorkspaceSettings().catch(() => null),
+      ]);
       setDatasets(dsList);
       setDashboards(dbList);
+      if (aiRes) setAiSettings(aiRes.settings);
+      if (wsRes) {
+        setWorkspaceSettings(wsRes);
+        setWorkspaceFormatting(wsRes);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to load workspace.');
     } finally {
@@ -144,6 +184,7 @@ export function App() {
     <AppShell
       datasets={datasets}
       dashboards={dashboards}
+      aiSettings={aiSettings}
       route={route}
       theme={theme}
       sidebarCollapsed={sidebarCollapsed}
@@ -158,6 +199,47 @@ export function App() {
           <Loader2 className="h-5 w-5 animate-spin text-indigo-600" />
           <span>Loading workspace...</span>
         </div>
+      ) : route.kind === 'settings' ? (
+        <SettingsView
+          workspaceSettings={workspaceSettings}
+          onAiSettingsUpdated={(next) => setAiSettings(next)}
+          onWorkspaceSettingsUpdated={(next) => {
+            setWorkspaceSettings(next);
+            setWorkspaceFormatting(next);
+          }}
+          onWorkspaceRestored={() => void refreshLists()}
+          onNotify={showToast}
+        />
+      ) : route.kind === 'ask' ? (
+        <AskDataView
+          datasets={datasets}
+          dashboards={dashboards}
+          aiSettings={aiSettings}
+          theme={theme}
+          onDashboardCreatedOrUpdated={handleDashboardCreatedOrUpdated}
+          onNotify={showToast}
+        />
+      ) : route.kind === 'querylab' ? (
+        <QueryLabView
+          dashboards={dashboards}
+          onDatasetCreated={async (ds) => {
+            await refreshLists();
+            navigate({ kind: 'dataset', id: ds.id });
+          }}
+          onDashboardCreatedOrUpdated={handleDashboardCreatedOrUpdated}
+          onNotify={showToast}
+        />
+      ) : route.kind === 'recipes' ? (
+        <RecipesView
+          datasets={datasets}
+          onDatasetCreated={async (ds) => {
+            await refreshLists();
+            navigate({ kind: 'dataset', id: ds.id });
+          }}
+          onNotify={showToast}
+        />
+      ) : route.kind === 'automations' ? (
+        <AutomationView datasets={datasets} onNotify={showToast} />
       ) : route.kind === 'home' ? (
         <EmptyWorkspace
           datasets={datasets}
@@ -173,6 +255,10 @@ export function App() {
           dashboards={dashboards}
           theme={theme}
           onDatasetChanged={refreshLists}
+          onDatasetCreated={async (ds) => {
+            await refreshLists();
+            navigate({ kind: 'dataset', id: ds.id });
+          }}
           onDatasetDeleted={handleDatasetDeleted}
           onDashboardCreatedOrUpdated={handleDashboardCreatedOrUpdated}
           onNotify={showToast}
@@ -196,6 +282,10 @@ export function App() {
         initialTab={connectTab}
         onClose={() => setConnectOpen(false)}
         onConnected={handleDatasetConnected}
+        onOpenSettings={() => {
+          setConnectOpen(false);
+          navigate({ kind: 'settings' });
+        }}
       />
 
       {/* New Dashboard Modal */}

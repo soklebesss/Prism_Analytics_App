@@ -1,0 +1,16 @@
+{
+  "name": "@prism/cli",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Prism Analytics CLI — push datasets, run 0-token curation recipes, curate files, query charts, and export data via Push API v1.",
+  "main": "./dist/client.js",
+  "types": "./dist/client.d.ts",
+  "bin": {
+    "prism": "./dist/bin.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  }
+}

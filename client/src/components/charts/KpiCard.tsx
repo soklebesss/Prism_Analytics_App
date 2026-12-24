@@ -16,6 +16,11 @@ const AGG_TEXT: Record<KpiResult['aggregation'], string> = {
   count_distinct: 'Distinct Count',
   min: 'Minimum',
   max: 'Maximum',
+  median: 'Median (P50)',
+  p90: '90th Pct (P90)',
+  p95: '95th Pct (P95)',
+  p99: '99th Pct (P99)',
+  stddev: 'Std Dev',
 };
 
 export function KpiCard({ config, kpi, theme }: KpiCardProps) {
@@ -127,6 +132,23 @@ export function KpiCard({ config, kpi, theme }: KpiCardProps) {
             style={{ backgroundColor: accent }}
             aria-hidden="true"
           />
+          {kpi.comparison && (
+            <span
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
+                kpi.comparison.delta > 0
+                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                  : kpi.comparison.delta < 0
+                    ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+              title={`${kpi.comparison.currentPeriod}: ${formatMetricValue(kpi.comparison.currentValue, kpi.numberFormat, kpi.currencySymbol, false)} vs ${kpi.comparison.previousPeriod}: ${formatMetricValue(kpi.comparison.previousValue, kpi.numberFormat, kpi.currencySymbol, false)}`}
+            >
+              {kpi.comparison.deltaPct !== null
+                ? `${kpi.comparison.deltaPct > 0 ? '+' : ''}${kpi.comparison.deltaPct.toFixed(1)}%`
+                : `${kpi.comparison.delta > 0 ? '+' : ''}${formatMetricValue(kpi.comparison.delta, kpi.numberFormat, kpi.currencySymbol, true)}`}{' '}
+              {kpi.comparison.mode === 'previous_year' ? 'YoY' : `vs ${kpi.comparison.previousPeriod}`}
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
           <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">

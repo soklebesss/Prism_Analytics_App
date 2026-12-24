@@ -10,6 +10,7 @@ import {
   Check,
   Copy,
   Download,
+  FileCode2,
   Filter,
   GripVertical,
   LayoutGrid,
@@ -17,15 +18,22 @@ import {
   Lock,
   Pencil,
   Plus,
+  Printer,
   RefreshCw,
+  RotateCcw,
+  Sliders,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
   ChartConfig,
   ChartQueryResult,
+  DashboardBlueprint,
   DashboardDetail,
   DashboardFilterDefinition,
+  DashboardParameterDefinition,
   DashboardSummary,
   DashboardWidget,
   DatasetDetail,
@@ -41,6 +49,7 @@ import {
   type ActiveGlobalFilterMap,
 } from './GlobalFilterBar';
 import { AddWidgetModal } from './AddWidgetModal';
+import { ExecutiveBriefingModal } from './ExecutiveBriefingModal';
 
 interface DashboardViewProps {
   dashboardId: string;
@@ -57,6 +66,7 @@ function DashboardWidgetCard({
   widget,
   datasetName,
   globalFilters,
+  activeParamValues,
   refreshVersion,
   editMode,
   theme,
@@ -67,6 +77,7 @@ function DashboardWidgetCard({
   widget: DashboardWidget;
   datasetName: string;
   globalFilters: FilterCondition[];
+  activeParamValues: Record<string, number>;
   refreshVersion: number;
   editMode: boolean;
   theme: 'light' | 'dark';
@@ -82,6 +93,7 @@ function DashboardWidgetCard({
 
   const filterKey = JSON.stringify(globalFilters);
   const configKey = JSON.stringify(widget.chartConfig);
+  const paramKey = JSON.stringify(activeParamValues);
 
   useEffect(() => {
     setTablePage(1);
@@ -95,6 +107,7 @@ function DashboardWidgetCard({
       .queryDataset(widget.datasetId, {
         config: widget.chartConfig,
         filters: globalFilters,
+        parameters: Object.keys(activeParamValues).length > 0 ? activeParamValues : undefined,
         page: tablePage,
         pageSize: 15,
       })
@@ -111,7 +124,7 @@ function DashboardWidgetCard({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [widget.datasetId, configKey, filterKey, refreshVersion, tablePage]);
+  }, [widget.datasetId, configKey, filterKey, paramKey, refreshVersion, tablePage]);
 
   const isKpi = widget.chartConfig.chartType === 'kpi';
   const isTable = widget.chartConfig.chartType === 'table';
@@ -164,14 +177,24 @@ function DashboardWidgetCard({
             {datasetName}
           </span>
           {!isKpi && !isTable && (
-            <button
-              type="button"
-              onClick={() => rendererRef.current?.exportPng(widget.title)}
-              title="Export PNG"
-              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-            >
-              <Download className="h-3.5 w-3.5" />
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => rendererRef.current?.exportPng(widget.title)}
+                title="Export PNG"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => rendererRef.current?.exportSvg(widget.title)}
+                title="Export SVG Vector"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <FileCode2 className="h-3.5 w-3.5" />
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -224,6 +247,7 @@ function DashboardGridCanvas({
   dashboard,
   datasetDetails,
   activeFilterValues,
+  activeParamValues,
   refreshVersion,
   editMode,
   theme,
@@ -235,6 +259,7 @@ function DashboardGridCanvas({
   dashboard: DashboardDetail;
   datasetDetails: Record<string, DatasetDetail>;
   activeFilterValues: ActiveGlobalFilterMap;
+  activeParamValues: Record<string, number>;
   refreshVersion: number;
   editMode: boolean;
   theme: 'light' | 'dark';
@@ -298,6 +323,7 @@ function DashboardGridCanvas({
                   widget={widget}
                   datasetName={ds?.name ?? 'Dataset'}
                   globalFilters={activeFiltersForWidget}
+                  activeParamValues={activeParamValues}
                   refreshVersion={refreshVersion}
                   editMode={editMode}
                   theme={theme}
@@ -334,9 +360,24 @@ export function DashboardView({
   const [titleDraft, setTitleDraft] = useState('');
   const [refreshingLive, setRefreshingLive] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [briefingOpen, setBriefingOpen] = useState(false);
+  const blueprintInputRef = useRef<HTMLInputElement | null>(null);
 
   // Active global filter values (session state)
   const [activeFilterValues, setActiveFilterValues] = useState<ActiveGlobalFilterMap>({});
+  // Active What-If scenario parameter values
+  const [activeParamValues, setActiveParamValues] = useState<Record<string, number>>({});
+  const [addingParam, setAddingParam] = useState(false);
+  const [paramDraft, setParamDraft] = useState({
+    name: 'price_lift',
+    label: 'Price Lift',
+    min: -0.5,
+    max: 0.5,
+    step: 0.05,
+    defaultValue: 0,
+    unit: 'percent' as 'plain' | 'percent' | 'currency',
+  });
 
   // Modals
   const [addWidgetOpen, setAddWidgetOpen] = useState(false);
@@ -351,6 +392,11 @@ export function DashboardView({
       const detail = await api.getDashboard(dashboardId);
       setDashboard(detail);
       setTitleDraft(detail.name);
+      const initialParams: Record<string, number> = {};
+      for (const p of detail.parameters ?? []) {
+        initialParams[p.name] = p.defaultValue;
+      }
+      setActiveParamValues(initialParams);
 
       const uniqueDsIds = Array.from(new Set(detail.widgets.map((w) => w.datasetId)));
       const loaded = await Promise.all(
@@ -441,6 +487,63 @@ export function DashboardView({
     await onDashboardsChanged();
   }
 
+  async function handleAddScenarioParam() {
+    if (!dashboard) return;
+    const cleanName = paramDraft.name.trim().replace(/[^a-zA-Z0-9_]/g, '_');
+    if (!cleanName || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(cleanName)) {
+      onNotify('Parameter name must start with a letter or underscore (e.g. price_lift).');
+      return;
+    }
+    const existing = dashboard.parameters ?? [];
+    if (existing.some((p) => p.name === cleanName)) {
+      onNotify(`Parameter "$${cleanName}" already exists on this dashboard.`);
+      return;
+    }
+    const nextParam: DashboardParameterDefinition = {
+      id: `prm-${Math.random().toString(36).slice(2, 10)}`,
+      name: cleanName,
+      label: paramDraft.label.trim() || cleanName,
+      min: Number(paramDraft.min),
+      max: Number(paramDraft.max),
+      step: Math.max(0.0001, Number(paramDraft.step) || 0.05),
+      defaultValue: Number(paramDraft.defaultValue),
+      unit: paramDraft.unit,
+    };
+    try {
+      const updated = await api.updateDashboard(dashboard.id, {
+        parameters: [...existing, nextParam],
+      });
+      setDashboard(updated);
+      setActiveParamValues((prev) => ({ ...prev, [nextParam.name]: nextParam.defaultValue }));
+      setAddingParam(false);
+      onNotify(`Added What-If slider "$${nextParam.name}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save parameter.');
+    }
+  }
+
+  async function handleRemoveScenarioParam(paramId: string, paramName: string) {
+    if (!dashboard) return;
+    const updated = await api.updateDashboard(dashboard.id, {
+      parameters: (dashboard.parameters ?? []).filter((p) => p.id !== paramId),
+    });
+    setDashboard(updated);
+    setActiveParamValues((prev) => {
+      const next = { ...prev };
+      delete next[paramName];
+      return next;
+    });
+  }
+
+  function handleResetScenarioParams() {
+    if (!dashboard) return;
+    const defaults: Record<string, number> = {};
+    for (const p of dashboard.parameters ?? []) {
+      defaults[p.name] = p.defaultValue;
+    }
+    setActiveParamValues(defaults);
+  }
+
   async function handleAddQuickWidget(datasetId: string, config: ChartConfig, subtitle?: string) {
     if (!dashboard) return;
     await api.addWidget(dashboard.id, {
@@ -494,6 +597,43 @@ export function DashboardView({
       onNotify(err instanceof Error ? err.message : 'Refresh failed.');
     } finally {
       setRefreshingLive(false);
+    }
+  }
+
+  async function handleExportBlueprint() {
+    if (!dashboard) return;
+    try {
+      const bp = await api.exportDashboardBlueprint(dashboard.id);
+      const blob = new Blob([JSON.stringify(bp, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${dashboard.name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_blueprint.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify(`Exported blueprint for "${dashboard.name}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to export blueprint.');
+    }
+  }
+
+  async function handleImportBlueprintFile(file: File | null) {
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as DashboardBlueprint;
+      const targetDatasetId = datasets[0]?.id;
+      const res = await api.importDashboardBlueprint({
+        blueprint: parsed,
+        targetDatasetId,
+      });
+      await onDashboardsChanged();
+      onNotify(
+        `Imported "${res.dashboard.name}" (${res.widgetsImported} widget${res.widgetsImported === 1 ? '' : 's'})`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to import blueprint JSON.');
+    } finally {
+      if (blueprintInputRef.current) blueprintInputRef.current.value = '';
     }
   }
 
@@ -577,6 +717,17 @@ export function DashboardView({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => setBriefingOpen(true)}
+              disabled={dashboard.widgets.length === 0}
+              title="Generate verified AI Executive Briefing & schedule delivery"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>AI Briefing</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => void handleRefreshLiveData()}
               disabled={refreshingLive}
               title={hasLiveDatasets ? 'Sync live URL/SQL datasets and refresh charts' : 'Re-query all charts'}
@@ -585,6 +736,72 @@ export function DashboardView({
               <RefreshCw className={`h-3.5 w-3.5 ${refreshingLive ? 'animate-spin' : ''}`} />
               <span>{hasLiveDatasets ? 'Sync Live Data' : 'Refresh'}</span>
             </button>
+
+            <input
+              ref={blueprintInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => void handleImportBlueprintFile(e.target.files?.[0] ?? null)}
+            />
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setExportMenuOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export</span>
+              </button>
+              {exportMenuOpen && (
+                <div
+                  onMouseLeave={() => setExportMenuOpen(false)}
+                  className="absolute right-0 z-30 mt-1.5 w-52 rounded-xl border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-900"
+                >
+                  <a
+                    href={api.getDashboardSnapshotUrl(dashboard.id)}
+                    onClick={() => setExportMenuOpen(false)}
+                    className="flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 dark:text-slate-200 dark:hover:bg-indigo-950/60"
+                  >
+                    <FileCode2 className="h-3.5 w-3.5" />
+                    Offline HTML Snapshot
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      window.print();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 dark:text-slate-200 dark:hover:bg-indigo-950/60"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    Print / Save as PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportBlueprint();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 dark:text-slate-200 dark:hover:bg-indigo-950/60"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Export Blueprint (.json)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      blueprintInputRef.current?.click();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 dark:text-slate-200 dark:hover:bg-indigo-950/60"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Import Blueprint (.json)
+                  </button>
+                </div>
+              )}
+            </div>
 
             <button
               type="button"
@@ -634,6 +851,190 @@ export function DashboardView({
         onRemoveFilter={handleRemoveGlobalFilter}
       />
 
+      {/* What-If Scenario Parameter Bar */}
+      {((dashboard.parameters?.length ?? 0) > 0 || editMode) && (
+        <div className="shrink-0 border-b border-slate-200 bg-indigo-50/40 px-6 py-2.5 dark:border-slate-800 dark:bg-indigo-950/20">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+              <Sliders className="h-3.5 w-3.5" />
+              What-If Scenarios
+            </span>
+
+            {(dashboard.parameters ?? []).map((p) => {
+              const curVal = activeParamValues[p.name] ?? p.defaultValue;
+              const displayVal =
+                p.unit === 'percent'
+                  ? `${(curVal * 100).toFixed(1)}%`
+                  : p.unit === 'currency'
+                    ? `$${curVal.toLocaleString()}`
+                    : curVal.toLocaleString();
+              return (
+                <div
+                  key={p.id}
+                  className="flex items-center gap-2.5 rounded-xl border border-indigo-200/80 bg-white px-3 py-1.5 shadow-2xs dark:border-indigo-900/60 dark:bg-slate-900"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                      <span>{p.label}</span>
+                      <code className="rounded bg-slate-100 px-1 text-[10px] font-normal text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        ${p.name}
+                      </code>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={p.min}
+                    max={p.max}
+                    step={p.step}
+                    value={curVal}
+                    onChange={(e) =>
+                      setActiveParamValues((prev) => ({
+                        ...prev,
+                        [p.name]: Number(e.target.value),
+                      }))
+                    }
+                    className="w-28 accent-indigo-600"
+                  />
+                  <span className="min-w-[46px] text-right tabular-nums text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                    {displayVal}
+                  </span>
+                  {editMode && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveScenarioParam(p.id, p.name)}
+                      className="rounded p-0.5 text-slate-400 hover:text-rose-500"
+                      title="Remove slider"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+            {(dashboard.parameters?.length ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={handleResetScenarioParams}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            )}
+
+            {editMode && !addingParam && (
+              <button
+                type="button"
+                onClick={() => setAddingParam(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-dashed border-indigo-400 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 dark:border-indigo-700 dark:text-indigo-300 dark:hover:bg-indigo-950/50"
+              >
+                <Plus className="h-3 w-3" />
+                Add Scenario Slider
+              </button>
+            )}
+          </div>
+
+          {editMode && addingParam && (
+            <div className="mt-2.5 flex flex-wrap items-end gap-2 rounded-xl border border-indigo-200 bg-white p-3 dark:border-indigo-900/60 dark:bg-slate-900">
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500">
+                  Variable ($name)
+                </label>
+                <input
+                  type="text"
+                  value={paramDraft.name}
+                  onChange={(e) => setParamDraft((d) => ({ ...d, name: e.target.value }))}
+                  className="w-28 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500">Label</label>
+                <input
+                  type="text"
+                  value={paramDraft.label}
+                  onChange={(e) => setParamDraft((d) => ({ ...d, label: e.target.value }))}
+                  className="w-32 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500">Min</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={paramDraft.min}
+                  onChange={(e) => setParamDraft((d) => ({ ...d, min: Number(e.target.value) }))}
+                  className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500">Max</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={paramDraft.max}
+                  onChange={(e) => setParamDraft((d) => ({ ...d, max: Number(e.target.value) }))}
+                  className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500">Step</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={paramDraft.step}
+                  onChange={(e) => setParamDraft((d) => ({ ...d, step: Number(e.target.value) }))}
+                  className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500">Default</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={paramDraft.defaultValue}
+                  onChange={(e) =>
+                    setParamDraft((d) => ({ ...d, defaultValue: Number(e.target.value) }))
+                  }
+                  className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="mb-0.5 block text-[10px] font-medium text-slate-500">Unit</label>
+                <select
+                  value={paramDraft.unit}
+                  onChange={(e) =>
+                    setParamDraft((d) => ({
+                      ...d,
+                      unit: e.target.value as 'plain' | 'percent' | 'currency',
+                    }))
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="percent">Percent (0.1 = 10%)</option>
+                  <option value="plain">Number</option>
+                  <option value="currency">Currency ($)</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleAddScenarioParam()}
+                className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                Save Slider
+              </button>
+              <button
+                type="button"
+                onClick={() => setAddingParam(false)}
+                className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Dashboard Grid Canvas */}
       <div
         className={`flex-1 overflow-y-auto p-6 ${editMode ? 'dashboard-canvas-bg' : 'bg-slate-50 dark:bg-slate-950'}`}
@@ -664,6 +1065,7 @@ export function DashboardView({
             dashboard={dashboard}
             datasetDetails={datasetDetails}
             activeFilterValues={activeFilterValues}
+            activeParamValues={activeParamValues}
             refreshVersion={refreshVersion}
             editMode={editMode}
             theme={theme}
@@ -738,6 +1140,14 @@ export function DashboardView({
           }}
         />
       )}
+      {/* Executive Briefing Studio */}
+      <ExecutiveBriefingModal
+        open={briefingOpen}
+        dashboardId={dashboard.id}
+        dashboardName={dashboard.name}
+        onClose={() => setBriefingOpen(false)}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

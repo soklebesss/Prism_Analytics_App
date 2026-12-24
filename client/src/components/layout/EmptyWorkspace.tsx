@@ -4,7 +4,7 @@ import type { DashboardSummary, DatasetSummary } from '@prism/shared';
 interface EmptyWorkspaceProps {
   datasets: DatasetSummary[];
   dashboards: DashboardSummary[];
-  onOpenConnect: (tab: 'file' | 'url' | 'sql') => void;
+  onOpenConnect: (tab: 'file' | 'url' | 'sql' | 'curate') => void;
   onSelectDataset: (id: string) => void;
   onSelectDashboard: (id: string) => void;
   onCreateDashboard: () => void;
@@ -48,6 +48,16 @@ export function EmptyWorkspace({
       accent:
         'bg-indigo-50 text-indigo-600 ring-indigo-500/20 dark:bg-indigo-950/60 dark:text-indigo-400',
     },
+    {
+      tab: 'curate' as const,
+      title: 'AI Curate & Clean',
+      badge: 'DuckDB • Polars • Pandera',
+      description:
+        'Upload messy single or multi-file datasets (CSV, Parquet, JSON, Excel). An AI planner builds verified Polars scripts with an Audit Report.',
+      icon: Sparkles,
+      accent:
+        'bg-amber-50 text-amber-600 ring-amber-500/25 dark:bg-amber-500/15 dark:text-amber-300',
+    },
   ];
 
   return (
@@ -69,8 +79,8 @@ export function EmptyWorkspace({
           </p>
         </div>
 
-        {/* 3 Connector Launch Cards */}
-        <div className="grid gap-5 md:grid-cols-3">
+        {/* 4 Connector Launch Cards */}
+        <div className="grid gap-5 md:grid-cols-2">
           {connectors.map((c) => {
             const Icon = c.icon;
             return (

@@ -1,5 +1,15 @@
 import { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Loader2, Search } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Loader2,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
 import type { TableQueryResult } from '@prism/shared';
 import { api } from '../../api/client';
 
@@ -15,6 +25,7 @@ export function DataPreviewTable({ datasetId, refreshKey }: DataPreviewTableProp
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [sortBy, setSortBy] = useState<string | undefined>(undefined);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [maskPii, setMaskPii] = useState(true);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -41,6 +52,7 @@ export function DataPreviewTable({ datasetId, refreshKey }: DataPreviewTableProp
         sortBy,
         sortDir,
         search: debouncedSearch || undefined,
+        maskPii,
       })
       .then((res) => {
         if (!cancelled) setData(res);
@@ -51,7 +63,7 @@ export function DataPreviewTable({ datasetId, refreshKey }: DataPreviewTableProp
     return () => {
       cancelled = true;
     };
-  }, [datasetId, page, sortBy, sortDir, debouncedSearch, refreshKey]);
+  }, [datasetId, page, sortBy, sortDir, debouncedSearch, maskPii, refreshKey]);
 
   function toggleSort(colName: string) {
     if (sortBy === colName) {
@@ -64,19 +76,38 @@ export function DataPreviewTable({ datasetId, refreshKey }: DataPreviewTableProp
   }
 
   const totalPages = data ? Math.max(1, Math.ceil(data.totalRows / data.pageSize)) : 1;
+  const hasPiiColumns = Boolean(data?.columns.some((c) => c.isPii));
 
   return (
     <div className="prism-card space-y-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative w-full max-w-xs">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search across all columns..."
-            className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pr-3 pl-9 text-xs focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
-          />
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full max-w-xs sm:w-64">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search across all columns..."
+              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pr-3 pl-9 text-xs focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          {hasPiiColumns && (
+            <button
+              type="button"
+              onClick={() => setMaskPii((m) => !m)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                maskPii
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+              }`}
+              title="Toggle PII value masking in preview"
+            >
+              {maskPii ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              <span>{maskPii ? 'PII Masked' : 'Showing Raw PII'}</span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-3 text-xs text-slate-500">
@@ -123,7 +154,12 @@ export function DataPreviewTable({ datasetId, refreshKey }: DataPreviewTableProp
                       onClick={() => toggleSort(col.name)}
                       className="inline-flex items-center gap-1 hover:text-indigo-600 dark:hover:text-indigo-400"
                     >
-                      <span>{col.name}</span>
+                      <span>{col.alias || col.name}</span>
+                      {col.isPii && (
+                        <span title={`PII (${col.piiType ?? 'sensitive'})`}>
+                          <ShieldAlert className="h-3 w-3 text-amber-500" />
+                        </span>
+                      )}
                       {isSorted &&
                         (sortDir === 'asc' ? (
                           <ArrowUp className="h-3 w-3 text-indigo-500" />

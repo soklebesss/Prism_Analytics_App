@@ -1,0 +1,14 @@
+node_modules
+**/node_modules
+dist
+**/dist
+.git
+.gitignore
+.pytest_cache
+**/__pycache__
+server/curation_engine/.venv
+server/data
+data
+*.log
+.env
+.env.*

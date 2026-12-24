@@ -1,17 +1,19 @@
 import { useEffect, useState } from 'react';
-import { Database, FileSpreadsheet, Globe, X } from 'lucide-react';
+import { Database, FileSpreadsheet, Globe, Sparkles, X } from 'lucide-react';
 import type { DatasetDetail } from '@prism/shared';
 import { FileUploadForm } from './FileUploadForm';
 import { UrlConnectorForm } from './UrlConnectorForm';
 import { SqlConnectorForm } from './SqlConnectorForm';
+import { CurationUploadForm } from '../curation/CurationUploadForm';
 
-export type ConnectorTab = 'file' | 'url' | 'sql';
+export type ConnectorTab = 'file' | 'url' | 'sql' | 'curate';
 
 interface ConnectDataModalProps {
   open: boolean;
   initialTab: ConnectorTab;
   onClose: () => void;
   onConnected: (dataset: DatasetDetail) => void;
+  onOpenSettings?: () => void;
 }
 
 export function ConnectDataModal({
@@ -19,6 +21,7 @@ export function ConnectDataModal({
   initialTab,
   onClose,
   onConnected,
+  onOpenSettings,
 }: ConnectDataModalProps) {
   const [tab, setTab] = useState<ConnectorTab>(initialTab);
 
@@ -30,13 +33,19 @@ export function ConnectDataModal({
 
   const tabs: Array<{ id: ConnectorTab; label: string; icon: typeof FileSpreadsheet }> = [
     { id: 'file', label: 'Local File', icon: FileSpreadsheet },
+    { id: 'curate', label: 'AI Curate', icon: Sparkles },
     { id: 'url', label: 'URL / Google Sheet', icon: Globe },
     { id: 'sql', label: 'SQL Database', icon: Database },
   ];
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
-      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Connect a Dataset"
+        className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
           <div>
@@ -83,6 +92,13 @@ export function ConnectDataModal({
         {/* Form body */}
         <div className="overflow-y-auto px-6 py-5">
           {tab === 'file' && <FileUploadForm onSuccess={onConnected} onCancel={onClose} />}
+          {tab === 'curate' && (
+            <CurationUploadForm
+              onSuccess={onConnected}
+              onCancel={onClose}
+              onOpenSettings={onOpenSettings}
+            />
+          )}
           {tab === 'url' && <UrlConnectorForm onSuccess={onConnected} onCancel={onClose} />}
           {tab === 'sql' && <SqlConnectorForm onSuccess={onConnected} onCancel={onClose} />}
         </div>

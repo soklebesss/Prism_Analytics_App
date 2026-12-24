@@ -14,6 +14,7 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState('');
   const [sheetName, setSheetName] = useState('');
+  const [tableName, setTableName] = useState('');
   const [jsonPath, setJsonPath] = useState('');
   const [preview, setPreview] = useState<DataPreviewResult | null>(null);
   const [inspecting, setInspecting] = useState(false);
@@ -23,7 +24,10 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
 
   const isJson = file ? /\.(json|ndjson|jsonl)$/i.test(file.name) : false;
 
-  async function inspectFile(targetFile: File, opts?: { sheetName?: string; jsonPath?: string }) {
+  async function inspectFile(
+    targetFile: File,
+    opts?: { sheetName?: string; tableName?: string; jsonPath?: string },
+  ) {
     setInspecting(true);
     setError(null);
     try {
@@ -31,6 +35,9 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
       setPreview(result);
       if (result.selectedSheet) {
         setSheetName(result.selectedSheet);
+      }
+      if (result.selectedTable) {
+        setTableName(result.selectedTable);
       }
     } catch (err) {
       setPreview(null);
@@ -44,6 +51,7 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
     if (!selected) return;
     setFile(selected);
     setSheetName('');
+    setTableName('');
     setJsonPath('');
     const baseName = selected.name.replace(/\.[^.]+$/, '');
     setName(baseName || selected.name);
@@ -57,10 +65,17 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
     }
   }
 
+  async function handleTableChange(nextTable: string) {
+    setTableName(nextTable);
+    if (file) {
+      await inspectFile(file, { tableName: nextTable });
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!file) {
-      setError('Select a CSV, Excel (.xlsx), or JSON file first.');
+      setError('Select a CSV, Excel (.xlsx), JSON, Parquet, or DuckDB file first.');
       return;
     }
     setSubmitting(true);
@@ -69,6 +84,7 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
       const dataset = await api.uploadFileDataset(file, {
         name: name.trim() || undefined,
         sheetName: sheetName || undefined,
+        tableName: tableName || undefined,
         jsonPath: jsonPath.trim() || undefined,
       });
       onSuccess(dataset);
@@ -104,7 +120,7 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
         <input
           ref={inputRef}
           type="file"
-          accept=".csv,.tsv,.xlsx,.json,.ndjson,.jsonl,.txt"
+          accept=".csv,.tsv,.xlsx,.json,.ndjson,.jsonl,.parquet,.pq,.duckdb,.txt"
           className="hidden"
           onChange={(e) => handleFileSelected(e.target.files?.[0] ?? null)}
         />
@@ -129,7 +145,7 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
               Drop your file here, or <span className="text-indigo-600 dark:text-indigo-400">browse</span>
             </div>
             <div className="mt-1 text-xs text-slate-500">
-              Supports CSV, TSV, Excel (.xlsx), JSON, and NDJSON up to 50 MB
+              Supports CSV, TSV, Excel (.xlsx), JSON, NDJSON, Parquet (.parquet), and DuckDB (.duckdb) up to 100 MB
             </div>
           </>
         )}
@@ -165,6 +181,25 @@ export function FileUploadForm({ onSuccess, onCancel }: FileUploadFormProps) {
                 {preview.sheets.map((s) => (
                   <option key={s} value={s}>
                     {s}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {preview?.tables && preview.tables.length > 0 && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                DuckDB Table ({preview.tables.length})
+              </label>
+              <select
+                value={tableName}
+                onChange={(e) => void handleTableChange(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              >
+                {preview.tables.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
                   </option>
                 ))}
               </select>

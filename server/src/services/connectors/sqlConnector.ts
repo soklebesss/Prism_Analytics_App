@@ -1,9 +1,39 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Client as PgClient } from 'pg';
+import { Pool as PgPool, type PoolClient as PgPoolClient } from 'pg';
 import mysql from 'mysql2/promise';
 import type { DataPreviewResult, SqlSourceConfig, SqlTableInfo } from '@prism/shared';
+
+const DEFAULT_QUERY_TIMEOUT_MS = 30_000;
+const MAX_POOLS = 12;
+
+const pgPools = new Map<string, PgPool>();
+const mysqlPools = new Map<string, mysql.Pool>();
+
+function poolCacheKey(prefix: string, config: SqlSourceConfig): string {
+  const material = JSON.stringify({
+    prefix,
+    connectionString: config.connectionString ?? '',
+    host: config.host ?? 'localhost',
+    port: config.port ?? 0,
+    database: config.database ?? '',
+    user: config.user ?? '',
+    password: config.password ?? '',
+    ssl: Boolean(config.ssl),
+    sslRejectUnauthorized: config.sslRejectUnauthorized !== false,
+  });
+  return crypto.createHash('sha256').update(material).digest('hex');
+}
+
+export async function closeSqlPools(): Promise<void> {
+  const pgCloses = Array.from(pgPools.values()).map((p) => p.end().catch(() => {}));
+  const myCloses = Array.from(mysqlPools.values()).map((p) => p.end().catch(() => {}));
+  pgPools.clear();
+  mysqlPools.clear();
+  await Promise.all([...pgCloses, ...myCloses]);
+}
 
 const FORBIDDEN_SQL_KEYWORDS = [
   'INSERT',
@@ -163,6 +193,15 @@ function resolveSqlitePath(config: SqlSourceConfig, dataDir: string): string {
     throw new Error('Provide a local SQLite file path or upload a .sqlite / .db file.');
   }
 
+  const hostedMode = process.env.PRISM_HOSTED_MODE?.toLowerCase() === 'true';
+  const explicitlyAllowed = process.env.PRISM_ALLOW_LOCAL_SQLITE_PATH?.toLowerCase() === 'true';
+  const explicitlyBlocked = process.env.PRISM_DISABLE_LOCAL_SQLITE_PATH?.toLowerCase() === 'true';
+  if (explicitlyBlocked || (hostedMode && !explicitlyAllowed)) {
+    throw new Error(
+      'Direct local SQLite file paths are disabled in hosted mode. Upload a .sqlite / .db file instead (or set PRISM_ALLOW_LOCAL_SQLITE_PATH=true).',
+    );
+  }
+
   const resolved = path.resolve(config.sqlitePath.trim());
   if (!fs.existsSync(resolved)) {
     throw new Error(`SQLite database file not found at "${resolved}".`);
@@ -194,16 +233,38 @@ function buildQueryFromConfig(config: SqlSourceConfig, limit: number): string {
   return `SELECT * FROM ${qualified} LIMIT ${safeLimit}`;
 }
 
-async function withPgClient<T>(
-  config: SqlSourceConfig,
-  fn: (client: PgClient) => Promise<T>,
-): Promise<T> {
-  const client = new PgClient(
+function resolveQueryTimeoutMs(config: SqlSourceConfig): number {
+  const raw = config.queryTimeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS;
+  return Math.max(1000, Math.min(120_000, Math.round(raw)));
+}
+
+function getOrCreatePgPool(config: SqlSourceConfig): PgPool {
+  const key = poolCacheKey('pg', config);
+  const existing = pgPools.get(key);
+  if (existing) return existing;
+
+  if (pgPools.size >= MAX_POOLS) {
+    const oldestKey = pgPools.keys().next().value;
+    if (oldestKey) {
+      void pgPools.get(oldestKey)?.end().catch(() => {});
+      pgPools.delete(oldestKey);
+    }
+  }
+
+  const sslOpt = config.ssl
+    ? { rejectUnauthorized: config.sslRejectUnauthorized !== false }
+    : undefined;
+  const queryTimeout = resolveQueryTimeoutMs(config);
+
+  const pool = new PgPool(
     config.connectionString
       ? {
           connectionString: config.connectionString,
-          ssl: config.ssl ? { rejectUnauthorized: false } : undefined,
-          connectionTimeoutMillis: 10000,
+          ssl: sslOpt,
+          connectionTimeoutMillis: 10_000,
+          query_timeout: queryTimeout,
+          idleTimeoutMillis: 30_000,
+          max: 4,
         }
       : {
           host: config.host || 'localhost',
@@ -211,37 +272,73 @@ async function withPgClient<T>(
           database: config.database,
           user: config.user,
           password: config.password,
-          ssl: config.ssl ? { rejectUnauthorized: false } : undefined,
-          connectionTimeoutMillis: 10000,
+          ssl: sslOpt,
+          connectionTimeoutMillis: 10_000,
+          query_timeout: queryTimeout,
+          idleTimeoutMillis: 30_000,
+          max: 4,
         },
   );
-  await client.connect();
+  pgPools.set(key, pool);
+  return pool;
+}
+
+async function withPgClient<T>(
+  config: SqlSourceConfig,
+  fn: (client: PgPoolClient) => Promise<T>,
+): Promise<T> {
+  const pool = getOrCreatePgPool(config);
+  const client = await pool.connect();
   try {
     return await fn(client);
   } finally {
-    await client.end().catch(() => {});
+    client.release();
   }
 }
 
-async function withMysqlConnection<T>(
-  config: SqlSourceConfig,
-  fn: (conn: mysql.Connection) => Promise<T>,
-): Promise<T> {
-  const conn = config.connectionString
-    ? await mysql.createConnection(config.connectionString)
-    : await mysql.createConnection({
+function getOrCreateMysqlPool(config: SqlSourceConfig): mysql.Pool {
+  const key = poolCacheKey('mysql', config);
+  const existing = mysqlPools.get(key);
+  if (existing) return existing;
+
+  if (mysqlPools.size >= MAX_POOLS) {
+    const oldestKey = mysqlPools.keys().next().value;
+    if (oldestKey) {
+      void mysqlPools.get(oldestKey)?.end().catch(() => {});
+      mysqlPools.delete(oldestKey);
+    }
+  }
+
+  const sslOpt = config.ssl
+    ? { rejectUnauthorized: config.sslRejectUnauthorized !== false }
+    : undefined;
+
+  const pool = config.connectionString
+    ? mysql.createPool(config.connectionString)
+    : mysql.createPool({
         host: config.host || 'localhost',
         port: config.port ?? 3306,
         database: config.database,
         user: config.user,
         password: config.password,
-        ssl: config.ssl ? { rejectUnauthorized: false } : undefined,
-        connectTimeout: 10000,
+        ssl: sslOpt,
+        connectTimeout: 10_000,
+        connectionLimit: 4,
       });
+  mysqlPools.set(key, pool);
+  return pool;
+}
+
+async function withMysqlConnection<T>(
+  config: SqlSourceConfig,
+  fn: (conn: mysql.PoolConnection) => Promise<T>,
+): Promise<T> {
+  const pool = getOrCreateMysqlPool(config);
+  const conn = await pool.getConnection();
   try {
     return await fn(conn);
   } finally {
-    await conn.end().catch(() => {});
+    conn.release();
   }
 }
 
@@ -333,9 +430,11 @@ export async function fetchSqlSource(
   }
 
   if (config.engine === 'postgres') {
+    const timeoutMs = resolveQueryTimeoutMs(config);
     return withPgClient(config, async (client) => {
       await client.query('BEGIN TRANSACTION READ ONLY');
       try {
+        await client.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
         const res = await client.query(sql);
         return normalizeRowObjects(res.rows as Record<string, unknown>[]);
       } finally {
@@ -345,11 +444,12 @@ export async function fetchSqlSource(
   }
 
   // MySQL
+  const timeoutMs = resolveQueryTimeoutMs(config);
   return withMysqlConnection(config, async (conn) => {
     await conn.query('SET TRANSACTION READ ONLY');
     await conn.beginTransaction();
     try {
-      const [rows] = await conn.query<mysql.RowDataPacket[]>(sql);
+      const [rows] = await conn.query<mysql.RowDataPacket[]>({ sql, timeout: timeoutMs });
       return normalizeRowObjects(rows as unknown as Record<string, unknown>[]);
     } finally {
       await conn.rollback().catch(() => {});

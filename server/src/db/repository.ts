@@ -1,18 +1,23 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type { SQLInputValue } from 'node:sqlite';
-import type {
-  ChartConfig,
-  ChartSuggestion,
-  ColumnProfile,
-  DashboardDetail,
-  DashboardFilterDefinition,
-  DashboardSummary,
-  DashboardWidget,
-  DatasetDetail,
-  DatasetSummary,
-  SourceSubtype,
-  SourceType,
-  WidgetLayout,
+import {
+  generateChartSuggestions,
+  type ChartConfig,
+  type ChartSuggestion,
+  type ColumnMetadataOverride,
+  type ColumnProfile,
+  type DashboardDetail,
+  type DashboardFilterDefinition,
+  type DashboardParameterDefinition,
+  type DashboardSummary,
+  type DashboardWidget,
+  type DatasetDetail,
+  type DatasetSummary,
+  type SourceSubtype,
+  type SourceType,
+  type StorageFormat,
+  type WidgetLayout,
 } from '@prism/shared';
 import type { AppDatabase } from './database.js';
 import { decryptJson, encryptJson, redactSourceConfig } from '../utils/crypto.js';
@@ -47,6 +52,9 @@ interface RawDatasetRow {
   source_config_encrypted: string | null;
   source_summary: string;
   table_name: string;
+  storage_format?: StorageFormat | null;
+  parquet_path?: string | null;
+  column_metadata_json?: string | null;
   row_count: number;
   columns_json: string;
   suggestions_json: string;
@@ -55,11 +63,63 @@ interface RawDatasetRow {
   updated_at: string;
 }
 
+function parseColumnMetadata(raw: string | null | undefined): Record<string, ColumnMetadataOverride> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, ColumnMetadataOverride>;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+export function applyColumnMetadataOverrides(
+  columns: ColumnProfile[],
+  metadata: Record<string, ColumnMetadataOverride>,
+): ColumnProfile[] {
+  return columns.map((col) => {
+    const ov = metadata[col.name];
+    if (!ov) return col;
+    const next: ColumnProfile = { ...col };
+    if (ov.alias !== undefined) {
+      next.alias = ov.alias || undefined;
+    }
+    if (ov.description !== undefined) {
+      next.description = ov.description || undefined;
+    }
+    if (ov.typeOverride) {
+      next.type = ov.typeOverride;
+    }
+    if (ov.numberFormatOverride) {
+      next.numberFormat = ov.numberFormatOverride;
+    }
+    if (ov.currencySymbolOverride !== undefined) {
+      next.currencySymbol = ov.currencySymbolOverride || undefined;
+    }
+    if (typeof ov.isPii === 'boolean') {
+      next.isPii = ov.isPii;
+      if (!ov.isPii) {
+        next.piiType = undefined;
+      } else {
+        next.piiType = ov.piiType ?? next.piiType ?? 'custom';
+      }
+    } else if (ov.piiType) {
+      next.isPii = true;
+      next.piiType = ov.piiType;
+    }
+    return next;
+  });
+}
+
 interface RawDashboardRow {
   id: string;
   name: string;
   description: string | null;
   global_filters_json: string;
+  parameters_json?: string | null;
   created_at: string;
   updated_at: string;
   widget_count?: number;
@@ -79,7 +139,24 @@ interface RawWidgetRow {
 
 export interface StoredDatasetRecord extends DatasetDetail {
   tableName: string;
+  storageFormat: StorageFormat;
+  parquetPath: string | null;
+  columnMetadata: Record<string, ColumnMetadataOverride>;
   decryptedSourceConfig: Record<string, unknown>;
+}
+
+export interface CreateParquetDatasetInput {
+  id?: string;
+  name: string;
+  description?: string | null;
+  sourceType: SourceType;
+  sourceSubtype: SourceSubtype;
+  sourceConfig: Record<string, unknown>;
+  sourceSummary: string;
+  parquetPath: string;
+  rowCount: number;
+  columns: ColumnProfile[];
+  suggestions: ChartSuggestion[];
 }
 
 export interface CreateDatasetInput {
@@ -123,6 +200,7 @@ export class AnalyticsRepository {
       sourceType: row.source_type,
       sourceSubtype: row.source_subtype,
       sourceSummary: row.source_summary,
+      storageFormat: (row.storage_format === 'parquet' ? 'parquet' : 'sqlite') as StorageFormat,
       rowCount: row.row_count,
       columnCount: columns.length,
       lastSyncedAt: row.last_synced_at,
@@ -132,12 +210,15 @@ export class AnalyticsRepository {
   }
 
   private mapStoredDataset(row: RawDatasetRow): StoredDatasetRecord {
-    const columns = JSON.parse(row.columns_json) as ColumnProfile[];
+    const baseColumns = JSON.parse(row.columns_json) as ColumnProfile[];
+    const columnMetadata = parseColumnMetadata(row.column_metadata_json);
+    const columns = applyColumnMetadataOverrides(baseColumns, columnMetadata);
     const suggestions = JSON.parse(row.suggestions_json) as ChartSuggestion[];
     const decrypted = decryptJson<Record<string, unknown>>(
       row.source_config_encrypted,
       this.appDb.dataDir,
     );
+    const storageFormat: StorageFormat = row.storage_format === 'parquet' ? 'parquet' : 'sqlite';
 
     return {
       id: row.id,
@@ -146,6 +227,8 @@ export class AnalyticsRepository {
       sourceType: row.source_type,
       sourceSubtype: row.source_subtype,
       sourceSummary: row.source_summary,
+      storageFormat,
+      parquetPath: row.parquet_path ?? null,
       rowCount: row.row_count,
       columnCount: columns.length,
       lastSyncedAt: row.last_synced_at,
@@ -154,6 +237,7 @@ export class AnalyticsRepository {
       columns,
       suggestions,
       sourceConfig: redactSourceConfig(decrypted),
+      columnMetadata,
       tableName: row.table_name,
       decryptedSourceConfig: decrypted,
     };
@@ -193,6 +277,24 @@ export class AnalyticsRepository {
       this.db.exec('ROLLBACK');
       this.db.exec(`DROP TABLE IF EXISTS "${safeTable}"`);
       throw err;
+    }
+
+    // Auto-create B-tree indexes on date and low-cardinality categorical columns after bulk load
+    const indexCandidates = columns
+      .filter(
+        (c) =>
+          c.type === 'date' ||
+          ((c.type === 'category' || c.type === 'boolean') &&
+            c.distinctCount >= 2 &&
+            c.distinctCount <= 500),
+      )
+      .slice(0, 6);
+
+    for (const col of indexCandidates) {
+      const safeCol = assertSafeStorageColumn(col.storageName);
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS "idx_${safeTable}_${safeCol}" ON "${safeTable}" ("${safeCol}")`,
+      );
     }
   }
 
@@ -238,6 +340,154 @@ export class AnalyticsRepository {
     return this.getDatasetDetail(id)!;
   }
 
+  public createParquetDataset(input: CreateParquetDatasetInput): DatasetDetail {
+    const id = input.id ?? crypto.randomUUID();
+    const tableName = generateTableName('ds');
+    const now = new Date().toISOString();
+    const encryptedConfig = encryptJson(input.sourceConfig, this.appDb.dataDir);
+
+    this.db
+      .prepare(
+        `INSERT INTO datasets (
+          id, name, description, source_type, source_subtype,
+          source_config_encrypted, source_summary, table_name,
+          storage_format, parquet_path, column_metadata_json,
+          row_count, columns_json, suggestions_json,
+          last_synced_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'parquet', ?, '{}', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.description ?? null,
+        input.sourceType,
+        input.sourceSubtype,
+        encryptedConfig,
+        input.sourceSummary,
+        tableName,
+        input.parquetPath,
+        input.rowCount,
+        JSON.stringify(input.columns),
+        JSON.stringify(input.suggestions),
+        now,
+        now,
+        now,
+      );
+
+    return this.getDatasetDetail(id)!;
+  }
+
+  public replaceParquetDataset(
+    id: string,
+    input: {
+      parquetPath: string;
+      rowCount: number;
+      columns: ColumnProfile[];
+      suggestions: ChartSuggestion[];
+      sourceSummary?: string;
+      sourceConfig?: Record<string, unknown>;
+    },
+  ): DatasetDetail | null {
+    const existing = this.getStoredDataset(id);
+    if (!existing) return null;
+
+    const oldTable = assertSafeTableName(existing.tableName);
+    const oldParquetPath = existing.parquetPath;
+    const now = new Date().toISOString();
+    const encryptedConfig = input.sourceConfig
+      ? encryptJson(input.sourceConfig, this.appDb.dataDir)
+      : null;
+
+    this.db.exec('BEGIN');
+    try {
+      if (existing.storageFormat === 'sqlite') {
+        this.db.exec(`DROP TABLE IF EXISTS "${oldTable}"`);
+      }
+      if (encryptedConfig !== null) {
+        this.db
+          .prepare(
+            `UPDATE datasets
+             SET storage_format = 'parquet', parquet_path = ?, row_count = ?,
+                 columns_json = ?, suggestions_json = ?, source_summary = ?,
+                 source_config_encrypted = ?, last_synced_at = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            input.parquetPath,
+            input.rowCount,
+            JSON.stringify(input.columns),
+            JSON.stringify(input.suggestions),
+            input.sourceSummary ?? existing.sourceSummary,
+            encryptedConfig,
+            now,
+            now,
+            id,
+          );
+      } else {
+        this.db
+          .prepare(
+            `UPDATE datasets
+             SET storage_format = 'parquet', parquet_path = ?, row_count = ?,
+                 columns_json = ?, suggestions_json = ?, source_summary = ?,
+                 last_synced_at = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            input.parquetPath,
+            input.rowCount,
+            JSON.stringify(input.columns),
+            JSON.stringify(input.suggestions),
+            input.sourceSummary ?? existing.sourceSummary,
+            now,
+            now,
+            id,
+          );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    if (oldParquetPath && oldParquetPath !== input.parquetPath) {
+      fs.rmSync(oldParquetPath, { force: true });
+    }
+    return this.getDatasetDetail(id);
+  }
+
+  public updateDatasetColumnMetadata(
+    id: string,
+    patch: Record<string, ColumnMetadataOverride>,
+  ): DatasetDetail | null {
+    const row = this.db
+      .prepare('SELECT * FROM datasets WHERE id = ?')
+      .get(id) as unknown as RawDatasetRow | undefined;
+    if (!row) return null;
+
+    const baseColumns = JSON.parse(row.columns_json) as ColumnProfile[];
+    const validColNames = new Set(baseColumns.map((c) => c.name));
+    const currentMeta = parseColumnMetadata(row.column_metadata_json);
+
+    for (const [colName, ov] of Object.entries(patch)) {
+      if (!validColNames.has(colName)) continue;
+      currentMeta[colName] = { ...(currentMeta[colName] ?? {}), ...ov };
+    }
+
+    const effectiveCols = applyColumnMetadataOverrides(baseColumns, currentMeta);
+    const refreshedSuggestions = generateChartSuggestions(effectiveCols, row.row_count);
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `UPDATE datasets
+         SET column_metadata_json = ?, suggestions_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(JSON.stringify(currentMeta), JSON.stringify(refreshedSuggestions), now, id);
+
+    return this.getDatasetDetail(id);
+  }
+
   public listDatasets(): DatasetSummary[] {
     const rows = this.db
       .prepare('SELECT * FROM datasets ORDER BY updated_at DESC')
@@ -256,7 +506,7 @@ export class AnalyticsRepository {
   public getDatasetDetail(id: string): DatasetDetail | null {
     const stored = this.getStoredDataset(id);
     if (!stored) return null;
-    const { tableName: _t, decryptedSourceConfig: _d, ...detail } = stored;
+    const { tableName: _t, parquetPath: _p, decryptedSourceConfig: _d, ...detail } = stored;
     return detail;
   }
 
@@ -283,6 +533,7 @@ export class AnalyticsRepository {
     if (!existing) return null;
 
     const oldTable = assertSafeTableName(existing.tableName);
+    const oldParquetPath = existing.parquetPath;
     const tmpTable = generateTableName('tmp');
     const now = new Date().toISOString();
 
@@ -301,7 +552,8 @@ export class AnalyticsRepository {
         this.db
           .prepare(
             `UPDATE datasets
-             SET row_count = ?, columns_json = ?, suggestions_json = ?,
+             SET storage_format = 'sqlite', parquet_path = NULL,
+                 row_count = ?, columns_json = ?, suggestions_json = ?,
                  source_summary = ?, source_config_encrypted = ?,
                  last_synced_at = ?, updated_at = ?
              WHERE id = ?`,
@@ -320,7 +572,8 @@ export class AnalyticsRepository {
         this.db
           .prepare(
             `UPDATE datasets
-             SET row_count = ?, columns_json = ?, suggestions_json = ?,
+             SET storage_format = 'sqlite', parquet_path = NULL,
+                 row_count = ?, columns_json = ?, suggestions_json = ?,
                  source_summary = ?, last_synced_at = ?, updated_at = ?
              WHERE id = ?`,
           )
@@ -341,6 +594,9 @@ export class AnalyticsRepository {
       throw err;
     }
 
+    if (oldParquetPath) {
+      fs.rmSync(oldParquetPath, { force: true });
+    }
     return this.getDatasetDetail(id);
   }
 
@@ -349,6 +605,7 @@ export class AnalyticsRepository {
     if (!existing) return false;
 
     const safeTable = assertSafeTableName(existing.tableName);
+    const oldParquetPath = existing.parquetPath;
     this.db.exec('BEGIN');
     try {
       this.db.prepare('DELETE FROM datasets WHERE id = ?').run(id);
@@ -357,6 +614,9 @@ export class AnalyticsRepository {
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
+    }
+    if (oldParquetPath) {
+      fs.rmSync(oldParquetPath, { force: true });
     }
     return true;
   }
@@ -417,6 +677,9 @@ export class AnalyticsRepository {
       name: row.name,
       description: row.description,
       globalFilters: JSON.parse(row.global_filters_json) as DashboardFilterDefinition[],
+      parameters: row.parameters_json
+        ? (JSON.parse(row.parameters_json) as DashboardParameterDefinition[])
+        : [],
       widgets: widgetRows.map((w) => this.mapWidget(w)),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -427,19 +690,21 @@ export class AnalyticsRepository {
     name: string;
     description?: string | null;
     globalFilters?: DashboardFilterDefinition[];
+    parameters?: DashboardParameterDefinition[];
   }): DashboardDetail {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO dashboards (id, name, description, global_filters_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO dashboards (id, name, description, global_filters_json, parameters_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.name,
         input.description ?? null,
         JSON.stringify(input.globalFilters ?? []),
+        JSON.stringify(input.parameters ?? []),
         now,
         now,
       );
@@ -452,6 +717,7 @@ export class AnalyticsRepository {
       name?: string;
       description?: string | null;
       globalFilters?: DashboardFilterDefinition[];
+      parameters?: DashboardParameterDefinition[];
     },
   ): DashboardDetail | null {
     const existing = this.getDashboardDetail(id);
@@ -461,13 +727,14 @@ export class AnalyticsRepository {
     this.db
       .prepare(
         `UPDATE dashboards
-         SET name = ?, description = ?, global_filters_json = ?, updated_at = ?
+         SET name = ?, description = ?, global_filters_json = ?, parameters_json = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         updates.name ?? existing.name,
         updates.description !== undefined ? updates.description : existing.description,
         JSON.stringify(updates.globalFilters ?? existing.globalFilters),
+        JSON.stringify(updates.parameters ?? existing.parameters ?? []),
         now,
         id,
       );

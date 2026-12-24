@@ -6,9 +6,16 @@ dist/
 *.tsbuildinfo
 
 # Local runtime data & secrets
+data/
 server/data/
 .env
 .env.local
+
+# Python curation runtime
+server/curation_engine/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
 
 # Logs & OS files
 *.log

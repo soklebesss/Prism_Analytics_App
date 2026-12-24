@@ -136,6 +136,9 @@ describe('Connectors, Storage, and Ingestion', () => {
     const repo = new AnalyticsRepository(appDb);
     const ingestion = new IngestionService(appDb, repo);
 
+    const prevAllowPrivate = process.env.PRISM_ALLOW_PRIVATE_URLS;
+    process.env.PRISM_ALLOW_PRIVATE_URLS = 'true';
+
     try {
       const url = `http://127.0.0.1:${port}/api/metrics`;
       const fetched = await fetchUrlData({
@@ -177,6 +180,11 @@ describe('Connectors, Storage, and Ingestion', () => {
         fetchUrlData({ url: `http://127.0.0.1:${port}/page`, format: 'auto' }),
       ).rejects.toThrow(/HTML webpage/i);
     } finally {
+      if (prevAllowPrivate === undefined) {
+        delete process.env.PRISM_ALLOW_PRIVATE_URLS;
+      } else {
+        process.env.PRISM_ALLOW_PRIVATE_URLS = prevAllowPrivate;
+      }
       appDb.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
