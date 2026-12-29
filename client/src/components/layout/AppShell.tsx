@@ -17,6 +17,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import type { AiSettingsPublic, DashboardSummary, DatasetSummary } from '@prism/shared';
+import { isBrowserMode } from '../../api/client';
 
 export type ActiveRoute =
   | { kind: 'home' }
@@ -313,6 +314,20 @@ export function AppShell({
 
         {/* Footer */}
         <div className="space-y-1 border-t border-slate-200/80 p-2.5 dark:border-slate-800">
+          {isBrowserMode() && !sidebarCollapsed && (
+            <button
+              type="button"
+              onClick={() => onNavigate({ kind: 'settings' })}
+              className="mb-1 flex w-full items-center justify-between rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
+              title="Running in Browser-Only Mode (CSV/JSON analytics locally in browser). Click to configure an optional Remote Backend URL in Settings."
+            >
+              <span className="flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                Browser Mode
+              </span>
+              <span className="text-[10px] underline">Connect API</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onNavigate({ kind: 'settings' })}

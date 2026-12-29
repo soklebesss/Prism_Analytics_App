@@ -29,7 +29,12 @@ import type {
   WorkspaceBackupBundle,
   WorkspaceSettings,
 } from '@prism/shared';
-import { api } from '../../api/client';
+import {
+  api,
+  getStoredApiBaseUrl,
+  isBrowserMode,
+  setApiBaseUrl,
+} from '../../api/client';
 import { COLOR_PALETTES, PALETTE_LABELS } from '../charts/formatters';
 import { AiSettingsView } from './AiSettingsView';
 import { ApiTokensPanel } from './ApiTokensPanel';
@@ -74,7 +79,12 @@ export function SettingsView({
   onWorkspaceRestored,
   onNotify,
 }: SettingsViewProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('ai');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() =>
+    isBrowserMode() ? 'general' : 'ai',
+  );
+  const [backendUrlInput, setBackendUrlInput] = useState<string>(() => getStoredApiBaseUrl());
+  const [testingBackend, setTestingBackend] = useState(false);
+  const [backendStatus, setBackendStatus] = useState<string | null>(null);
 
   // ---- General & Formatting State ----
   const [ws, setWs] = useState<WorkspaceSettings | null>(workspaceSettings);
@@ -384,6 +394,80 @@ export function SettingsView({
             {/* TAB 2: GENERAL & FORMATTING */}
             {activeTab === 'general' && ws && (
               <form onSubmit={handleSaveWorkspace} className="space-y-5">
+                <section className="prism-card space-y-3 rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Backend Server Connection
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {isBrowserMode()
+                          ? 'Currently running in Browser-Only Mode (CSV/JSON uploads, charts, and dashboards run locally in your browser). Connect a hosted Prism backend URL to unlock SQL databases, DuckDB Query Lab, AI Curation, and Alerts.'
+                          : 'Leave blank to use the same-origin backend server, or point to a remote Prism Analytics server URL.'}
+                      </p>
+                    </div>
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                        isBrowserMode()
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                          : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      }`}
+                    >
+                      {isBrowserMode() ? 'Browser-Only Mode' : 'Connected to Backend'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="url"
+                      value={backendUrlInput}
+                      onChange={(e) => setBackendUrlInput(e.target.value)}
+                      placeholder="https://your-prism-backend.example.com (optional)"
+                      className="min-w-[260px] flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={testingBackend || !backendUrlInput.trim()}
+                      onClick={async () => {
+                        setTestingBackend(true);
+                        setBackendStatus(null);
+                        try {
+                          const target = backendUrlInput.trim().replace(/\/+$/, '');
+                          const r = await fetch(`${target}/api/health`);
+                          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                          setBackendStatus('Backend reachable! Click "Save & Reload" to switch.');
+                        } catch (err) {
+                          setBackendStatus(
+                            `Connection failed: ${err instanceof Error ? err.message : 'Unable to reach server'}`,
+                          );
+                        } finally {
+                          setTestingBackend(false);
+                        }
+                      }}
+                      className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      {testingBackend ? 'Testing...' : 'Test URL'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApiBaseUrl(backendUrlInput);
+                        onNotify(
+                          backendUrlInput.trim()
+                            ? 'Saved Remote Backend URL. Reloading...'
+                            : 'Cleared Remote Backend URL. Reloading...',
+                        );
+                        window.setTimeout(() => window.location.reload(), 300);
+                      }}
+                      className="rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                    >
+                      Save &amp; Reload
+                    </button>
+                  </div>
+                  {backendStatus && (
+                    <p className="text-xs text-slate-600 dark:text-slate-300">{backendStatus}</p>
+                  )}
+                </section>
+
                 <section className="prism-card space-y-4 rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
                   <div>
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-white">

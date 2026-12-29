@@ -33,7 +33,7 @@ import type {
   DatasetDetail,
   DatasetExportFormat,
 } from '@prism/shared';
-import { api } from '../../api/client';
+import { api, browserApi, isBrowserMode } from '../../api/client';
 import { ChartSuggestionsGrid } from './ChartSuggestionsGrid';
 import { SchemaProfileGrid } from './SchemaProfileGrid';
 import { DataPreviewTable } from './DataPreviewTable';
@@ -439,9 +439,19 @@ export function DatasetWorkspace({
                   ).map((item) => (
                     <a
                       key={item.fmt}
-                      href={api.getDatasetExportUrl(dataset.id, item.fmt)}
-                      onClick={() => {
+                      href={isBrowserMode() ? '#' : api.getDatasetExportUrl(dataset.id, item.fmt)}
+                      onClick={(e) => {
                         setExportMenuOpen(false);
+                        if (isBrowserMode()) {
+                          e.preventDefault();
+                          try {
+                            browserApi.downloadDatasetExport(dataset.id, item.fmt);
+                            onNotify(`Downloaded "${dataset.name}.${item.fmt}"`);
+                          } catch (err) {
+                            onNotify(err instanceof Error ? err.message : 'Export failed.');
+                          }
+                          return;
+                        }
                         onNotify(`Exporting "${dataset.name}" as ${item.fmt.toUpperCase()}...`);
                       }}
                       className="block rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 dark:text-slate-200 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-300"

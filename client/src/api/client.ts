@@ -85,6 +85,18 @@ import type {
   WorkspaceSettings,
   WorkspaceSettingsUpdateInput,
 } from '@prism/shared';
+import { isBrowserMode, resolveApiUrl } from './backendConfig';
+import { browserApi } from './browserMode';
+
+export {
+  getApiBaseUrl,
+  getStoredApiBaseUrl,
+  isBrowserMode,
+  isStaticHostingEnvironment,
+  resolveApiUrl,
+  setApiBaseUrl,
+} from './backendConfig';
+export { browserApi } from './browserMode';
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -120,8 +132,97 @@ async function handleResponse<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+function browserModeFallbackResponse(url: string, init?: RequestInit): Response {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const path = url.split('?')[0] ?? url;
+  if (method === 'GET') {
+    const jsonResp = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    if (/^\/api\/curation\/datasets\/[^/]+\/audit$/.test(path)) {
+      return jsonResp({ error: 'Not found' }, 404);
+    }
+    if (path === '/api/settings/ai') {
+      return jsonResp({
+        settings: {
+          mode: 'cloud',
+          provider: 'gemini',
+          model: 'gemini-4-helium',
+          base_url: null,
+          has_api_key: false,
+          api_key_masked: null,
+          privacy_mode_schema_only: true,
+          max_retries: 3,
+          max_row_drop_pct: 20,
+          updated_at: new Date().toISOString(),
+        },
+        providers: [],
+      });
+    }
+    if (path === '/api/settings/ai/usage') {
+      return jsonResp({
+        usage: {
+          total_calls: 0,
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          total_estimated_cost_usd: 0,
+          by_provider: [],
+          recent: [],
+        },
+      });
+    }
+    if (path === '/api/settings/workspace/storage') {
+      return jsonResp({
+        storage: {
+          dataDir: 'browser://localStorage',
+          totalBytes: 0,
+          sqliteDbBytes: 0,
+          curationRawBytes: 0,
+          curationCuratedBytes: 0,
+          curationScriptsBytes: 0,
+          uploadsBytes: 0,
+          curationJobCount: 0,
+          orphanedJobCount: 0,
+          orphanedJobBytes: 0,
+        },
+      });
+    }
+    if (/\/metrics$/.test(path)) return jsonResp({ metrics: [] });
+    if (/\/versions$/.test(path)) return jsonResp({ versions: [] });
+    if (path === '/api/connections') return jsonResp({ connections: [] });
+    if (path === '/api/curation/jobs') return jsonResp({ jobs: [] });
+    if (path === '/api/recipes') return jsonResp({ recipes: [] });
+    if (path === '/api/query-lab/tables') return jsonResp({ tables: [] });
+    if (path === '/api/query-lab/saved') return jsonResp({ queries: [] });
+    if (path === '/api/query-lab/relationships') return jsonResp({ relationships: [] });
+    if (path === '/api/automation/schedules') return jsonResp({ schedules: [] });
+    if (/\/runs$/.test(path)) return jsonResp({ runs: [] });
+    if (path === '/api/automation/alerts') return jsonResp({ rules: [] });
+    if (path === '/api/automation/alerts/events') return jsonResp({ events: [] });
+    if (/\/briefings$/.test(path)) return jsonResp({ briefings: [] });
+    if (path === '/api/ai/briefing-schedules') return jsonResp({ schedules: [] });
+    if (path === '/api/settings/tokens') return jsonResp({ tokens: [] });
+  }
+  return new Response(
+    JSON.stringify({
+      error:
+        'This feature requires the Prism Node.js/Python backend. Run locally with "npm run dev" or Docker, or configure a Remote Backend URL in Settings → General.',
+    }),
+    { status: 501, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
+async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  if (isBrowserMode() && url.startsWith('/api/')) {
+    return browserModeFallbackResponse(url, init);
+  }
+  return fetch(resolveApiUrl(url), init);
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await apiFetch(url, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -161,11 +262,13 @@ export interface SqlConnectPayload extends SqlPreviewPayload {
 export const api = {
   // ---- Datasets ----
   async listDatasets(): Promise<DatasetSummary[]> {
+    if (isBrowserMode()) return browserApi.listDatasets();
     const res = await requestJson<{ datasets: DatasetSummary[] }>('/api/datasets');
     return res.datasets;
   },
 
   async getDataset(id: string): Promise<DatasetDetail> {
+    if (isBrowserMode()) return browserApi.getDataset(id);
     const res = await requestJson<{ dataset: DatasetDetail }>(`/api/datasets/${encodeURIComponent(id)}`);
     return res.dataset;
   },
@@ -174,6 +277,7 @@ export const api = {
     id: string,
     updates: { name?: string; description?: string | null },
   ): Promise<DatasetDetail> {
+    if (isBrowserMode()) return browserApi.updateDataset(id, updates);
     const res = await requestJson<{ dataset: DatasetDetail }>(
       `/api/datasets/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify(updates) },
@@ -182,8 +286,9 @@ export const api = {
   },
 
   async deleteDataset(id: string): Promise<void> {
+    if (isBrowserMode()) return browserApi.deleteDataset(id);
     await handleResponse<void>(
-      await fetch(`/api/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -191,13 +296,14 @@ export const api = {
     file: File,
     opts?: { sheetName?: string; tableName?: string; jsonPath?: string; delimiter?: string },
   ): Promise<DataPreviewResult> {
+    if (isBrowserMode()) return browserApi.inspectUploadedFile(file, opts);
     const fd = new FormData();
     fd.append('file', file);
     if (opts?.sheetName) fd.append('sheetName', opts.sheetName);
     if (opts?.tableName) fd.append('tableName', opts.tableName);
     if (opts?.jsonPath) fd.append('jsonPath', opts.jsonPath);
     if (opts?.delimiter) fd.append('delimiter', opts.delimiter);
-    const res = await fetch('/api/datasets/upload/inspect', { method: 'POST', body: fd });
+    const res = await apiFetch('/api/datasets/upload/inspect', { method: 'POST', body: fd });
     return handleResponse<DataPreviewResult>(res);
   },
 
@@ -205,6 +311,7 @@ export const api = {
     file: File,
     opts: { name?: string; description?: string; sheetName?: string; tableName?: string; jsonPath?: string },
   ): Promise<DatasetDetail> {
+    if (isBrowserMode()) return browserApi.uploadFileDataset(file, opts);
     const fd = new FormData();
     fd.append('file', file);
     if (opts.name) fd.append('name', opts.name);
@@ -212,7 +319,7 @@ export const api = {
     if (opts.sheetName) fd.append('sheetName', opts.sheetName);
     if (opts.tableName) fd.append('tableName', opts.tableName);
     if (opts.jsonPath) fd.append('jsonPath', opts.jsonPath);
-    const res = await fetch('/api/datasets/upload', { method: 'POST', body: fd });
+    const res = await apiFetch('/api/datasets/upload', { method: 'POST', body: fd });
     const data = await handleResponse<{ dataset: DatasetDetail }>(res);
     return data.dataset;
   },
@@ -222,11 +329,12 @@ export const api = {
     file: File,
     opts?: { sheetName?: string; jsonPath?: string },
   ): Promise<DatasetDetail> {
+    if (isBrowserMode()) return browserApi.replaceDatasetFile(datasetId, file, opts);
     const fd = new FormData();
     fd.append('file', file);
     if (opts?.sheetName) fd.append('sheetName', opts.sheetName);
     if (opts?.jsonPath) fd.append('jsonPath', opts.jsonPath);
-    const res = await fetch(`/api/datasets/${encodeURIComponent(datasetId)}/replace-file`, {
+    const res = await apiFetch(`/api/datasets/${encodeURIComponent(datasetId)}/replace-file`, {
       method: 'POST',
       body: fd,
     });
@@ -242,6 +350,7 @@ export const api = {
     connectionId?: string;
     pagination?: UrlPaginationConfig;
   }): Promise<DataPreviewResult> {
+    if (isBrowserMode()) return browserApi.previewUrl(payload);
     return requestJson<DataPreviewResult>('/api/datasets/url/preview', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -259,6 +368,7 @@ export const api = {
     connectionId?: string;
     pagination?: UrlPaginationConfig;
   }): Promise<DatasetDetail> {
+    if (isBrowserMode()) return browserApi.connectUrlDataset(payload);
     const res = await requestJson<{ dataset: DatasetDetail }>('/api/datasets/url', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -271,7 +381,7 @@ export const api = {
   ): Promise<{ uploadedSqliteFile: string; originalFileName: string; tables: SqlTableInfo[] }> {
     const fd = new FormData();
     fd.append('file', file);
-    const res = await fetch('/api/datasets/sql/upload-sqlite', { method: 'POST', body: fd });
+    const res = await apiFetch('/api/datasets/sql/upload-sqlite', { method: 'POST', body: fd });
     return handleResponse<{
       uploadedSqliteFile: string;
       originalFileName: string;
@@ -310,6 +420,7 @@ export const api = {
   },
 
   async queryDataset(id: string, payload: ChartQueryRequest): Promise<ChartQueryResult> {
+    if (isBrowserMode()) return browserApi.queryDataset(id, payload);
     return requestJson<ChartQueryResult>(`/api/datasets/${encodeURIComponent(id)}/query`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -327,6 +438,7 @@ export const api = {
       maskPii?: boolean;
     } = {},
   ): Promise<TableQueryResult> {
+    if (isBrowserMode()) return browserApi.getDatasetRows(id, opts);
     const params = new URLSearchParams();
     if (opts.page) params.set('page', String(opts.page));
     if (opts.pageSize) params.set('pageSize', String(opts.pageSize));
@@ -344,6 +456,7 @@ export const api = {
     datasetId: string,
     columns: Record<string, ColumnMetadataOverride>,
   ): Promise<DatasetDetail> {
+    if (isBrowserMode()) return browserApi.updateColumnMetadata(datasetId, columns);
     const res = await requestJson<{ dataset: DatasetDetail }>(
       `/api/datasets/${encodeURIComponent(datasetId)}/columns/metadata`,
       { method: 'PATCH', body: JSON.stringify({ columns }) },
@@ -360,6 +473,7 @@ export const api = {
   },
 
   async getColumnValues(id: string, column: string, search?: string): Promise<ColumnValuesResponse> {
+    if (isBrowserMode()) return browserApi.getColumnValues(id, column, search);
     const qs = search ? `?search=${encodeURIComponent(search)}` : '';
     return requestJson<ColumnValuesResponse>(
       `/api/datasets/${encodeURIComponent(id)}/columns/${encodeURIComponent(column)}/values${qs}`,
@@ -399,7 +513,7 @@ export const api = {
 
   async deleteDatasetMetric(datasetId: string, metricId: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(
+      await apiFetch(
         `/api/datasets/${encodeURIComponent(datasetId)}/metrics/${encodeURIComponent(metricId)}`,
         { method: 'DELETE' },
       ),
@@ -408,11 +522,13 @@ export const api = {
 
   // ---- Dashboards ----
   async listDashboards(): Promise<DashboardSummary[]> {
+    if (isBrowserMode()) return browserApi.listDashboards();
     const res = await requestJson<{ dashboards: DashboardSummary[] }>('/api/dashboards');
     return res.dashboards;
   },
 
   async getDashboard(id: string): Promise<DashboardDetail> {
+    if (isBrowserMode()) return browserApi.getDashboard(id);
     const res = await requestJson<{ dashboard: DashboardDetail }>(
       `/api/dashboards/${encodeURIComponent(id)}`,
     );
@@ -424,6 +540,7 @@ export const api = {
     description?: string;
     fromDatasetId?: string;
   }): Promise<DashboardDetail> {
+    if (isBrowserMode()) return browserApi.createDashboard(payload);
     const res = await requestJson<{ dashboard: DashboardDetail }>('/api/dashboards', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -440,6 +557,7 @@ export const api = {
       parameters?: DashboardParameterDefinition[];
     },
   ): Promise<DashboardDetail> {
+    if (isBrowserMode()) return browserApi.updateDashboard(id, payload);
     const res = await requestJson<{ dashboard: DashboardDetail }>(
       `/api/dashboards/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify(payload) },
@@ -448,8 +566,9 @@ export const api = {
   },
 
   async deleteDashboard(id: string): Promise<void> {
+    if (isBrowserMode()) return browserApi.deleteDashboard(id);
     await handleResponse<void>(
-      await fetch(`/api/dashboards/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/dashboards/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -463,6 +582,7 @@ export const api = {
       layout?: WidgetLayout;
     },
   ): Promise<DashboardWidget> {
+    if (isBrowserMode()) return browserApi.addWidget(dashboardId, payload);
     const res = await requestJson<{ widget: DashboardWidget }>(
       `/api/dashboards/${encodeURIComponent(dashboardId)}/widgets`,
       { method: 'POST', body: JSON.stringify(payload) },
@@ -480,6 +600,7 @@ export const api = {
       layout?: WidgetLayout;
     },
   ): Promise<DashboardWidget> {
+    if (isBrowserMode()) return browserApi.updateWidget(dashboardId, widgetId, payload);
     const res = await requestJson<{ widget: DashboardWidget }>(
       `/api/dashboards/${encodeURIComponent(dashboardId)}/widgets/${encodeURIComponent(widgetId)}`,
       { method: 'PATCH', body: JSON.stringify(payload) },
@@ -491,6 +612,7 @@ export const api = {
     dashboardId: string,
     layouts: Array<{ widgetId: string; layout: WidgetLayout }>,
   ): Promise<DashboardDetail> {
+    if (isBrowserMode()) return browserApi.saveDashboardLayouts(dashboardId, layouts);
     const res = await requestJson<{ dashboard: DashboardDetail }>(
       `/api/dashboards/${encodeURIComponent(dashboardId)}/layout`,
       { method: 'PUT', body: JSON.stringify({ layouts }) },
@@ -499,8 +621,9 @@ export const api = {
   },
 
   async deleteWidget(dashboardId: string, widgetId: string): Promise<void> {
+    if (isBrowserMode()) return browserApi.deleteWidget(dashboardId, widgetId);
     await handleResponse<void>(
-      await fetch(
+      await apiFetch(
         `/api/dashboards/${encodeURIComponent(dashboardId)}/widgets/${encodeURIComponent(widgetId)}`,
         { method: 'DELETE' },
       ),
@@ -550,6 +673,7 @@ export const api = {
 
   // ---- Workspace Settings, Storage & Backup ----
   async getWorkspaceSettings(): Promise<WorkspaceSettings> {
+    if (isBrowserMode()) return browserApi.getWorkspaceSettings();
     const res = await requestJson<{ settings: WorkspaceSettings }>('/api/settings/workspace');
     return res.settings;
   },
@@ -557,6 +681,7 @@ export const api = {
   async updateWorkspaceSettings(
     payload: WorkspaceSettingsUpdateInput,
   ): Promise<WorkspaceSettings> {
+    if (isBrowserMode()) return browserApi.updateWorkspaceSettings(payload);
     const res = await requestJson<{ settings: WorkspaceSettings }>('/api/settings/workspace', {
       method: 'PUT',
       body: JSON.stringify(payload),
@@ -628,7 +753,7 @@ export const api = {
 
   async deleteConnection(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -654,7 +779,7 @@ export const api = {
       fd.append('privacyMode', String(opts.privacyMode));
     }
 
-    const res = await fetch('/api/curation/run', { method: 'POST', body: fd });
+    const res = await apiFetch('/api/curation/run', { method: 'POST', body: fd });
     const text = await res.text();
     let data: Record<string, unknown> = {};
     if (text) {
@@ -679,7 +804,7 @@ export const api = {
   },
 
   async getDatasetCurationAudit(datasetId: string): Promise<CurationAuditReport | null> {
-    const res = await fetch(`/api/curation/datasets/${encodeURIComponent(datasetId)}/audit`);
+    const res = await apiFetch(`/api/curation/datasets/${encodeURIComponent(datasetId)}/audit`);
     if (res.status === 404) return null;
     const data = await handleResponse<{ audit_report: CurationAuditReport }>(res);
     return data.audit_report;
@@ -708,7 +833,7 @@ export const api = {
     if (opts.name) fd.append('name', opts.name);
     if (opts.userInstructions) fd.append('userInstructions', opts.userInstructions);
     if (typeof opts.privacyMode === 'boolean') fd.append('privacyMode', String(opts.privacyMode));
-    const res = await fetch('/api/curation/run?async=true', { method: 'POST', body: fd });
+    const res = await apiFetch('/api/curation/run?async=true', { method: 'POST', body: fd });
     return handleResponse<AsyncCurationStartResponse>(res);
   },
 
@@ -726,7 +851,7 @@ export const api = {
     onEvent: (evt: CurationJobEvent) => void,
     onError?: () => void,
   ): () => void {
-    const es = new EventSource(`/api/curation/jobs/${encodeURIComponent(jobId)}/events`);
+    const es = new EventSource(resolveApiUrl(`/api/curation/jobs/${encodeURIComponent(jobId)}/events`));
     es.onmessage = (msg) => {
       try {
         const parsed = JSON.parse(msg.data) as CurationJobEvent;
@@ -760,7 +885,7 @@ export const api = {
     recipeId: string,
     name?: string,
   ): Promise<CurationRecipeRunResult> {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/curation/run-from-dataset/${encodeURIComponent(datasetId)}`,
       {
         method: 'POST',
@@ -816,7 +941,7 @@ export const api = {
 
   async deleteRecipe(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/recipes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/recipes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -828,7 +953,7 @@ export const api = {
     const fd = new FormData();
     for (const file of files) fd.append('files', file);
     if (name) fd.append('name', name);
-    const res = await fetch(`/api/recipes/${encodeURIComponent(recipeId)}/run`, {
+    const res = await apiFetch(`/api/recipes/${encodeURIComponent(recipeId)}/run`, {
       method: 'POST',
       body: fd,
     });
@@ -858,7 +983,7 @@ export const api = {
     datasetId: string,
     name?: string,
   ): Promise<CurationRecipeRunResult> {
-    const res = await fetch(`/api/recipes/${encodeURIComponent(recipeId)}/run`, {
+    const res = await apiFetch(`/api/recipes/${encodeURIComponent(recipeId)}/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ datasetId, name }),
@@ -886,15 +1011,19 @@ export const api = {
 
   // ---- Phase 2: Universal Export, Blueprints & Snapshots ----
   getDatasetExportUrl(datasetId: string, format: DatasetExportFormat): string {
-    return `/api/datasets/${encodeURIComponent(datasetId)}/export?format=${encodeURIComponent(format)}`;
+    return resolveApiUrl(
+      `/api/datasets/${encodeURIComponent(datasetId)}/export?format=${encodeURIComponent(format)}`,
+    );
   },
 
   getCurationExportUrl(jobId: string, format: 'parquet' | 'csv' = 'parquet'): string {
-    return `/api/curation/jobs/${encodeURIComponent(jobId)}/export?format=${encodeURIComponent(format)}`;
+    return resolveApiUrl(
+      `/api/curation/jobs/${encodeURIComponent(jobId)}/export?format=${encodeURIComponent(format)}`,
+    );
   },
 
   getDashboardSnapshotUrl(dashboardId: string): string {
-    return `/api/dashboards/${encodeURIComponent(dashboardId)}/snapshot`;
+    return resolveApiUrl(`/api/dashboards/${encodeURIComponent(dashboardId)}/snapshot`);
   },
 
   async exportDashboardBlueprint(dashboardId: string): Promise<DashboardBlueprint> {
@@ -979,7 +1108,7 @@ export const api = {
 
   async deleteSavedQuery(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/query-lab/saved/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/query-lab/saved/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -1000,7 +1129,7 @@ export const api = {
 
   async deleteRelationship(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/query-lab/relationships/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/query-lab/relationships/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -1079,7 +1208,7 @@ export const api = {
 
   async deleteSchedule(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/automation/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/automation/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -1126,7 +1255,7 @@ export const api = {
 
   async deleteAlertRule(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/automation/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/automation/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -1212,7 +1341,7 @@ export const api = {
 
   async deleteBriefing(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/ai/briefings/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/ai/briefings/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -1234,7 +1363,7 @@ export const api = {
 
   async deleteBriefingSchedule(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/ai/briefing-schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/ai/briefing-schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 
@@ -1268,7 +1397,7 @@ export const api = {
 
   async deleteApiToken(id: string): Promise<void> {
     await handleResponse<void>(
-      await fetch(`/api/settings/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      await apiFetch(`/api/settings/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     );
   },
 };
